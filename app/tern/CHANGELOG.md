@@ -112,6 +112,7 @@ versions (`src/changelog.rs`).
 - On NixOS, a tab with a CPU or memory limit could fail to open, saying `systemctl` isn't installed
 - On WSLg, the mouse wheel scrolled too slowly and without smoothing
 - On Wayland, a screen block could ask for permission to share the screen again after an update
+- A page starting a view transition in a browser block could close Tern when WPE WebKit isn't installed
 
 #### iOS & Android
 
