@@ -1517,11 +1517,15 @@ impl Graphics {
 			// and answers nothing.
 			return;
 		}
-		let Some(image_id) = self
+		let Some((image_id, extra_frames)) = self
 			.loading
 			.loading_for
 			.map_or_else(|| self.lookup_image(cmd), |loading_for| Some(loading_for.image))
+			.and_then(|id| self.images.get(&id).map(|image| (id, image.frame_count())))
 		else {
+			if self.loading.loading_for.is_some() {
+				self.loading.release_buffers();
+			}
 			reply.fail(
 				Code::ENoEnt,
 				stencil_i18n::tr!(
@@ -1535,7 +1539,6 @@ impl Graphics {
 		};
 		// The frame number is 1-based; the two frames past the last one are the
 		// ones a new frame may take.
-		let extra_frames = self.images[&image_id].frame_count();
 		let mut frame_number = cmd.num_lines;
 		if frame_number == 0 || frame_number > extra_frames + 2 {
 			frame_number = extra_frames + 2;
@@ -2151,6 +2154,13 @@ impl Graphics {
 
 	/// Drop an image and everything it accounts for.
 	fn remove_image(&mut self, internal_id: u64) {
+		if self
+			.loading
+			.loading_for
+			.is_some_and(|loading| loading.image == internal_id)
+		{
+			self.loading.release_buffers();
+		}
 		if let Some(image) = self.images.remove(&internal_id) {
 			self.used_storage = self.used_storage.saturating_sub(image.used_storage);
 			self.touch();
@@ -3829,6 +3839,70 @@ mod tests {
 		game.clear(true);
 		assert!(game.visible_placements().is_empty());
 		assert_eq!(game.image_count(), 0);
+	}
+
+	#[test]
+	fn clearing_aborts_in_progress_chunked_uploads() {
+		let mut game = Graphics::new();
+		let ctx = ctx();
+
+		// Start a chunked transmit without placing the image, then clear the
+		// screen.
+		let _ = send(&mut game, &ctx, "a=t,f=32,i=1,s=1,v=1,m=1", &[]);
+		assert!(game.loading.loading_for.is_some());
+		assert_eq!(game.image_count(), 1);
+
+		game.clear(false);
+		assert!(game.loading.loading_for.is_none());
+		assert_eq!(game.image_count(), 0);
+
+		// A subsequent frame load with no id/number is ignored cleanly instead of
+		// panicking.
+		let no_id = send(&mut game, &ctx, "a=f", &[]);
+		assert!(no_id.reply.is_none());
+		assert!(game.loading.loading_for.is_none());
+
+		// A subsequent frame load referencing the dropped image replies ENOENT.
+		let missing = send(&mut game, &ctx, "a=f,i=1", &[]);
+		assert!(reply(&missing).starts_with("\u{1b}_Gi=1;ENOENT:"));
+
+		// Start a chunked animation frame upload on an unplaced image, then clear
+		// and continue.
+		let ok = send(&mut game, &ctx, "a=t,f=32,i=2,s=1,v=1", &[0, 0, 0, 255]);
+		assert_eq!(reply(&ok), "\u{1b}_Gi=2;OK\u{1b}\\");
+		let _ = send(&mut game, &ctx, "a=f,i=2,s=1,v=1,m=1", &[]);
+		assert!(game.loading.loading_for.is_some());
+
+		game.clear(false);
+		assert!(game.loading.loading_for.is_none());
+		assert_eq!(game.image_count(), 0);
+
+		let cont = send(&mut game, &ctx, "m=0", &[0, 0, 0, 255]);
+		assert!(game.loading.loading_for.is_none());
+		assert!(game.image_by_id(2).is_none());
+		assert!(
+			cont
+				.reply
+				.as_deref()
+				.is_none_or(|r| !std::str::from_utf8(r).unwrap_or("").contains(";OK"))
+		);
+
+		// End-to-end through Screen::feed with both ED 2 and RIS.
+		for reset in [b"\x1b[2J".as_slice(), b"\x1bc".as_slice()] {
+			let mut screen = crate::Screen::new(80, 24);
+			screen.feed(b"\x1b_Ga=t,f=32,i=1,s=1,v=1,m=1;\x1b\\");
+			screen.feed(reset);
+			let _ = screen.take_replies();
+			screen.feed(b"\x1b_Ga=f;\x1b\\");
+			assert!(screen.take_replies().is_empty());
+			screen.feed(b"\x1b_Ga=f,i=1;\x1b\\");
+			let replies = screen.take_replies();
+			assert!(
+				std::str::from_utf8(&replies)
+					.unwrap_or("")
+					.starts_with("\u{1b}_Gi=1;ENOENT:")
+			);
+		}
 	}
 
 	#[test]
