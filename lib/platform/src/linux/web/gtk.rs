@@ -15,7 +15,8 @@
 //! Accelerated compositing is off: an offscreen window has no GL context,
 //! and WebKit's DMA-BUF renderer aborts the process when it cannot make one
 //! (NVIDIA on Wayland), so pages paint with cairo and WebGL is unavailable.
-//! View transitions are also disabled (`ViewTransitions`,
+//! Where WebKitGTK exposes the switches (2.52.6, but not 2.54.6), we
+//! also disable view transitions (`ViewTransitions`,
 //! `CrossDocumentViewTransitions`): starting one forces WebKit into
 //! accelerated compositing despite `ACCELERATION_NEVER`, which asks GDK for a
 //! GL context on the offscreen window and aborts the process.
