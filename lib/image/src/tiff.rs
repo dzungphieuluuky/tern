@@ -595,7 +595,17 @@ fn decode_jpeg_tiff(
 	width: u32,
 	height: u32,
 ) -> Result<(Bitmap, Orientation), Error> {
+	if image.photometric == PALETTE {
+		return Err(malformed(stencil_i18n::tr!(
+			"error.unsupported_tiff_color_model",
+			other = image.photometric.to_string()
+		)));
+	}
 	let channels = image.channels()? as usize;
+	let spp = image.samples as usize;
+	if spp < channels || spp > 16 {
+		return Err(malformed(stencil_i18n::tr!("error.unsupported_tiff_samples_per_pixel")));
+	}
 	let (w, h) = (width as usize, height as usize);
 	let total_pixels = w.checked_mul(h).ok_or(Error::TooLarge)?;
 
@@ -647,7 +657,6 @@ fn decode_jpeg_tiff(
 		Vec::new()
 	};
 
-	let spp = image.samples as usize;
 	let (across, down) = (w.div_ceil(sw), h.div_ceil(sh));
 	let mut pixels = vec![Rgba8::TRANSPARENT; total_pixels];
 	let mut merged = Vec::new();
@@ -2121,6 +2130,38 @@ mod tests {
 		}
 		let jpeg = file_with_compression(7);
 		assert!(decode(Format::Tiff, &jpeg, Limits::NONE).is_err());
+	}
+
+	#[test]
+	fn jpeg_tiff_rejects_invalid_samples_per_pixel_and_palette() {
+		// Planar RGB JPEG-in-TIFF with spp < 3 would index s[2] out of bounds.
+		let mut f = fields(true, (1, 1), 8, 2, super::RGB as u16, 7);
+		f.push((tag::PLANAR, 3, 1, short(true, 2)));
+		let rgb_short_spp = file(true, &f, false, &[0]);
+		assert!(matches!(
+			decode(Format::Tiff, &rgb_short_spp, Limits::NONE),
+			Err(Error::Malformed(_))
+		));
+
+		// Planar JPEG-in-TIFF with huge spp would allocate total_pixels * spp
+		// bytes.
+		let mut f = fields(true, (1000, 1000), 8, u16::MAX, super::BLACK_IS_ZERO as u16, 7);
+		f.push((tag::PLANAR, 3, 1, short(true, 2)));
+		let huge_spp = file(true, &f, false, &[0]);
+		assert!(matches!(
+			decode(Format::Tiff, &huge_spp, Limits { side: 4096, pixels: 16_000_000 }),
+			Err(Error::Malformed(_))
+		));
+
+		// Planar PALETTE JPEG-in-TIFF with spp == 2 would fall into the CMYK
+		// branch and index s[3] out of bounds.
+		let mut f = fields(true, (1, 1), 8, 2, super::PALETTE as u16, 7);
+		f.push((tag::PLANAR, 3, 1, short(true, 2)));
+		let palette_jpeg = file(true, &f, false, &[0]);
+		assert!(matches!(
+			decode(Format::Tiff, &palette_jpeg, Limits::NONE),
+			Err(Error::Malformed(_))
+		));
 	}
 
 	fn file_with_compression(compression: u16) -> Vec<u8> {
