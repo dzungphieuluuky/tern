@@ -586,3 +586,73 @@ fn bundled_templates() {
 			.any(|r| r.pattern == "target")
 	);
 }
+
+#[test]
+fn gitattributes_macro_bombs_stay_bounded() {
+	// Self-referencing macro with high fan-out (previously k^8 OOM bomb).
+	let mut self_ref = String::from("[attr]a");
+	for _ in 0..20 {
+		self_ref.push_str(" a");
+	}
+	self_ref.push_str("\n* a eol=lf\n");
+	let warnings = lint(&parse(&self_ref, Flavor::Attributes));
+	assert!(
+		warnings
+			.iter()
+			.all(|l| !l.message.contains("eol has no effect"))
+	);
+
+	// Self-referencing macro that unsets text still triggers the eol lint once.
+	let cycle_unset = "[attr]a -text a\n* a eol=lf\n";
+	let warnings = lint(&parse(cycle_unset, Flavor::Attributes));
+	assert!(
+		warnings
+			.iter()
+			.any(|l| l.message.contains("eol has no effect"))
+	);
+
+	// Non-cyclic DAG macro bomb (previously exponential expansion).
+	use std::fmt::Write as _;
+	let mut dag = String::new();
+	for i in 0..8 {
+		let next = i + 1;
+		let _ = write!(dag, "[attr]m{i}");
+		for _ in 0..10 {
+			let _ = write!(dag, " m{next}");
+		}
+		dag.push('\n');
+	}
+	dag.push_str("[attr]m8 -text\n* m0 eol=lf\n");
+	let _ = lint(&parse(&dag, Flavor::Attributes));
+}
+
+#[test]
+fn gitignore_glob_handles_backtracking_and_globstars() {
+	// Previously exponential C(2m, m) backtracking hang.
+	let m = 24;
+	let ignore = format!("{}x\n!{}/b\n", "*a".repeat(m), "a".repeat(2 * m));
+	let _ = lint(&parse(&ignore, Flavor::Ignore));
+
+	// Correctness checks across **, **/, ***, *, ?, classes, and escapes.
+	for (pat, path, expected) in [
+		("**/b", "b", true),
+		("**/b", "a/b", true),
+		("**/b", "a/x/b", true),
+		("**/b", "ab", false),
+		("a/**/b", "a/b", true),
+		("a/**/b", "a/x/y/b", true),
+		("a/**", "a/x/y", true),
+		("a/**", "a", false),
+		("**", "any/path/here", true),
+		("a/***", "a/b", true),
+		("a/***", "a/b/c", false),
+		("*.rs", "main.rs", true),
+		("*.rs", "src/main.rs", false),
+		("foo[0-9]?.txt", "foo4a.txt", true),
+		("foo[0-9]?.txt", "foo4/.txt", false),
+		("foo\\*bar", "foo*bar", true),
+		("foo\\*bar", "fooxbar", false),
+	] {
+		assert_eq!(glob::matches(pat.as_bytes(), path.as_bytes()), expected, "{pat} vs {path}");
+	}
+}

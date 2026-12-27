@@ -33,6 +33,8 @@ const KNOWN: &[&str] = &[
 
 /// How deep macro expansion goes (macros naming macros).
 const MAX_MACRO_DEPTH: usize = 8;
+/// Maximum number of macro expansions inspected per rule (bounds DAG fan-out).
+const MAX_MACRO_STEPS: usize = 256;
 
 pub(super) fn lint(rules: &Rules) -> Vec<Lint> {
 	let mut out = Vec::new();
@@ -275,13 +277,10 @@ fn attributes(rules: &Rules, i: usize, out: &mut Vec<Lint>) {
 			});
 		}
 	}
-	let mut states = Vec::new();
-	expand(rules, &r.attrs, 0, &mut states);
-	let text_unset = states
-		.iter()
-		.rev()
-		.find(|(n, _)| n == "text")
-		.is_some_and(|(_, s)| *s == State::Unset);
+	let mut text_unset = false;
+	let mut active = Vec::new();
+	let mut steps = 0usize;
+	expand_text_unset(rules, &r.attrs, 0, &mut active, &mut steps, &mut text_unset);
 	if text_unset {
 		for a in r
 			.attrs
@@ -299,19 +298,34 @@ fn name_span(a: &Attr) -> std::ops::Range<usize> {
 	start..start + a.name.len()
 }
 
-/// `attrs` with set macros expanded, in order.
-fn expand(rules: &Rules, attrs: &[Attr], depth: usize, out: &mut Vec<(String, State)>) {
+/// Walks `attrs` with set macros expanded in order, recording whether the
+/// effective `text` attribute ends up unset. Tracks active macro indices to
+/// prevent cycles and caps total macro steps to bound DAG fan-out.
+fn expand_text_unset(
+	rules: &Rules,
+	attrs: &[Attr],
+	depth: usize,
+	active: &mut Vec<usize>,
+	steps: &mut usize,
+	text_unset: &mut bool,
+) {
 	for a in attrs {
-		out.push((a.name.clone(), a.state.clone()));
-		if a.state != State::Set || depth >= MAX_MACRO_DEPTH {
+		if a.name == "text" {
+			*text_unset = a.state == State::Unset;
+		}
+		if a.state != State::Set || depth >= MAX_MACRO_DEPTH || *steps >= MAX_MACRO_STEPS {
 			continue;
 		}
-		if let Some(m) = rules.macros.iter().rev().find(|m| m.name == a.name) {
-			expand(rules, &m.attrs, depth + 1, out);
-		} else if a.name == "binary" {
-			for name in ["diff", "merge", "text"] {
-				out.push((name.to_owned(), State::Unset));
+		if let Some(idx) = rules.macros.iter().rposition(|m| m.name == a.name) {
+			if active.contains(&idx) {
+				continue;
 			}
+			*steps += 1;
+			active.push(idx);
+			expand_text_unset(rules, &rules.macros[idx].attrs, depth + 1, active, steps, text_unset);
+			active.pop();
+		} else if a.name == "binary" {
+			*text_unset = true;
 		}
 	}
 }
