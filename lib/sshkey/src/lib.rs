@@ -276,15 +276,10 @@ pub struct PublicKey {
 	comment: String,
 }
 
-/// RFC 4251 section 6 algorithm name: non-empty printable ASCII without
+/// RFC 4251 section 6 algorithm name: 1–64 printable ASCII bytes without
 /// whitespace or commas.
 fn is_valid_algorithm_name(name: &str) -> bool {
-	!name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b',')
-}
-
-/// Strips control characters (including `\r` and `\n`) from a key comment.
-fn sanitize_comment(comment: &str) -> String {
-	comment.chars().filter(|&c| !c.is_control()).collect()
+	!name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
 impl PublicKey {
@@ -292,8 +287,10 @@ impl PublicKey {
 	/// reads as [`Key::Other`].
 	///
 	/// # Errors
-	/// [`Error::Malformed`] when a known kind's fields are missing, extra
-	/// or not a valid key.
+	/// [`Error::Malformed`] when a known kind's fields are missing, extra,
+	/// or not a valid key, or when an unknown algorithm name violates RFC 4251
+	/// section 6 (empty, longer than 64 bytes, or containing whitespace,
+	/// commas, or non-printable bytes).
 	pub fn from_blob(blob: &[u8]) -> Result<Self> {
 		let mut r = Reader::new(blob);
 		let name = r.str()?;
@@ -363,11 +360,9 @@ impl PublicKey {
 	/// The key as an OpenSSH public key line (an `authorized_keys` entry).
 	pub fn to_openssh(&self) -> String {
 		let base64 = STANDARD.encode(&self.blob);
-		let comment = sanitize_comment(&self.comment);
-		if comment.is_empty() {
-			format!("{} {base64}", self.algorithm())
-		} else {
-			format!("{} {base64} {comment}", self.algorithm())
+		match self.comment.as_str() {
+			"" => format!("{} {base64}", self.algorithm()),
+			comment => format!("{} {base64} {comment}", self.algorithm()),
 		}
 	}
 
@@ -400,7 +395,9 @@ impl PublicKey {
 	/// Replaces the comment, stripping control characters (including `\r`
 	/// and `\n`) so the serialized `authorized_keys` line stays single-line.
 	pub fn set_comment(&mut self, comment: impl Into<String>) {
-		self.comment = sanitize_comment(&comment.into());
+		let mut comment = comment.into();
+		comment.retain(|c| !c.is_control());
+		self.comment = comment;
 	}
 
 	/// Checks `sig`: by this key, in `namespace`, over `message`, and, made
@@ -622,7 +619,8 @@ impl PrivateKey {
 		let mut section = check.repeat(2);
 		section.extend_from_slice(&blob);
 		put_string(&mut section, &[&seed[..], &point[..]].concat());
-		let clean_comment = sanitize_comment(comment);
+		let mut clean_comment = comment.to_owned();
+		clean_comment.retain(|c| !c.is_control());
 		put_string(&mut section, clean_comment.as_bytes());
 		section.extend((1..=BLOCK as u8).take((BLOCK - section.len() % BLOCK) % BLOCK));
 		let mut raw = MAGIC.to_vec();
@@ -633,7 +631,7 @@ impl PrivateKey {
 		put_string(&mut raw, &blob);
 		put_string(&mut raw, &section);
 		let mut public = PublicKey::from_blob(&blob)?;
-		public.set_comment(clean_comment);
+		public.comment = clean_comment;
 		Ok(Self { public, secret: Secret::Ed25519(secret), pem: armor(PRIVATE_LABEL, &raw) })
 	}
 
@@ -1375,8 +1373,11 @@ mod tests {
 		assert!(matches!(PublicKey::from_openssh(&bad_line), Err(Error::Malformed)));
 
 		// 2. PrivateKey::ed25519 and set_comment strip newlines so to_openssh
-		//    stays single-line.
+		//    stays single-line and the stored comment itself is sanitized.
+		let expected_comment =
+			format!("alice@hostno-touch-required {}", second.public().to_openssh());
 		let crafted = PrivateKey::ed25519(&injected_comment).expect("crafted key");
+		assert_eq!(crafted.public().comment(), expected_comment);
 		let out = crafted.public().to_openssh();
 		assert!(!out.contains(['\r', '\n']));
 		let entries: Vec<_> = authorized_keys(&out).collect();
@@ -1384,33 +1385,46 @@ mod tests {
 		assert!(entries[0].options.is_empty());
 		assert_eq!(entries[0].key.blob(), crafted.public().blob());
 
-		// Round-tripping through PrivateKey::from_openssh also stays single-line.
+		// Round-tripping through PrivateKey::from_openssh preserves the cleaned
+		// comment written into the private PEM.
 		let reloaded = PrivateKey::from_openssh(crafted.to_openssh()).expect("reload");
+		assert_eq!(reloaded.public().comment(), expected_comment);
 		assert!(!reloaded.public().to_openssh().contains(['\r', '\n']));
 
 		let mut pub_key = first.public().clone();
 		pub_key.set_comment(injected_comment);
+		assert_eq!(pub_key.comment(), expected_comment);
 		let entries: Vec<_> = authorized_keys(&pub_key.to_openssh()).collect();
 		assert_eq!(entries.len(), 1);
 		assert!(entries[0].options.is_empty());
 		assert_eq!(entries[0].key.blob(), first.public().blob());
 
-		// 3. Key::Other algorithm names with whitespace, commas, newlines, or
-		//    empty are rejected.
-		for bad_alg in
-			["", "no-pty ssh-ed25519 AAAA", "ssh-other\nno-pty", "ssh-other,opt", "ssh-other\tfoo"]
-		{
+		// 3. Key::Other algorithm names that are empty, over 64 bytes, or contain
+		//    whitespace, commas, or newlines are rejected.
+		let too_long = "a".repeat(65);
+		for bad_alg in [
+			"",
+			"no-pty ssh-ed25519 AAAA",
+			"ssh-other\nno-pty",
+			"ssh-other,opt",
+			"ssh-other\tfoo",
+			too_long.as_str(),
+		] {
 			let mut blob = Vec::new();
 			put_string(&mut blob, bad_alg.as_bytes());
 			put_string(&mut blob, b"payload");
 			assert!(matches!(PublicKey::from_blob(&blob), Err(Error::Malformed)), "alg {bad_alg:?}");
 		}
 
-		// Valid unknown algorithm names still parse as Key::Other.
-		let mut valid_other = Vec::new();
-		put_string(&mut valid_other, b"ssh-ed25519-cert-v01@openssh.com");
-		put_string(&mut valid_other, b"payload");
-		let parsed = PublicKey::from_blob(&valid_other).expect("valid Key::Other");
-		assert_eq!(parsed.algorithm(), "ssh-ed25519-cert-v01@openssh.com");
+		// Valid unknown algorithm names (including 64 bytes) still parse as
+		// Key::Other.
+		let max_len = "a".repeat(64);
+		for ok_alg in ["ssh-ed25519-cert-v01@openssh.com", max_len.as_str()] {
+			let mut valid_other = Vec::new();
+			put_string(&mut valid_other, ok_alg.as_bytes());
+			put_string(&mut valid_other, b"payload");
+			let parsed = PublicKey::from_blob(&valid_other).expect("valid Key::Other");
+			assert_eq!(parsed.algorithm(), ok_alg);
+		}
 	}
 }
