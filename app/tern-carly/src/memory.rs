@@ -17,7 +17,8 @@
 
 use std::{
 	fmt::Write as _,
-	fs, io,
+	fs::{self, File},
+	io::{self, Read as _},
 	path::{Component, Path, PathBuf},
 };
 
@@ -45,6 +46,8 @@ pub const VOICE_BUDGET: usize = 4_000;
 /// Most hits [`Workspace::search`] returns.
 pub const MAX_HITS: usize = 40;
 
+/// Maximum bytes read from a single workspace file.
+const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// The files [`Workspace::ensure`] seeds, with their templates.
 const SEEDS: &[(&str, &str)] = &[
 	(SOUL, include_str!("../templates/SOUL.md")),
@@ -219,11 +222,8 @@ impl Workspace {
 			Target::Soul => String::from(SOUL),
 			Target::Heartbeat => String::from(HEARTBEAT),
 		};
-		let path = self.root.join(&name);
-		if let Some(dir) = path.parent() {
-			fs::create_dir_all(dir)?;
-		}
-		let old = match fs::read_to_string(&path) {
+		let path = self.inside_for_write(&name)?;
+		let old = match read_bounded_file(&path) {
 			Ok(old) => old,
 			Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
 			Err(e) => return Err(e),
@@ -304,8 +304,7 @@ impl Workspace {
 	/// end, in words Carly can act on.
 	pub fn read(&self, path: &str, from: usize, lines: usize) -> Result<String, String> {
 		let file = self.inside(path)?;
-		let text = fs::read_to_string(&file).map_err(|e| format!("cannot read {path}: {e}"))?;
-		let from = from.max(1);
+		let text = read_bounded_file(&file).map_err(|e| format!("cannot read {path}: {e}"))?;
 		let total = xutf::lines_str(&text, xutf::LineEnds::Lf).count();
 		if total == 0 {
 			return Ok(format!("{path} is empty"));
@@ -357,17 +356,113 @@ impl Workspace {
 		Some(text[..end].to_owned())
 	}
 
-	/// `path` (relative, `/`-separated) inside the workspace.
+	/// `path` (relative, `/`-separated) inside the workspace, rejecting
+	/// symlinks and any resolved path outside `self.root`.
 	fn inside(&self, path: &str) -> Result<PathBuf, String> {
+		let outside = || format!("{path} is not a file in Carly's workspace");
 		let relative = Path::new(path.trim());
-		let normal = relative
-			.components()
-			.all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-		if relative.is_empty() || !normal {
-			return Err(format!("{path} is not a file in Carly's workspace"));
+		let mut has_normal = false;
+		for c in relative.components() {
+			match c {
+				Component::Normal(_) => has_normal = true,
+				Component::CurDir => {},
+				_ => return Err(outside()),
+			}
 		}
-		Ok(self.root.join(relative))
+		if !has_normal {
+			return Err(outside());
+		}
+		let canon_root = self
+			.root
+			.canonicalize()
+			.map_err(|e| format!("cannot read {path}: {e}"))?;
+		let mut cur = canon_root.clone();
+		for c in relative.components() {
+			if let Component::Normal(part) = c {
+				cur.push(part);
+				match fs::symlink_metadata(&cur) {
+					Ok(meta) if meta.file_type().is_symlink() => return Err(outside()),
+					Ok(_) => {},
+					Err(e) => return Err(format!("cannot read {path}: {e}")),
+				}
+			}
+		}
+		let canon_file = cur
+			.canonicalize()
+			.map_err(|e| format!("cannot read {path}: {e}"))?;
+		if !canon_file.starts_with(&canon_root) {
+			return Err(outside());
+		}
+		Ok(canon_file)
 	}
+
+	/// Prepares and validates a write target inside `self.root`, rejecting any
+	/// symlink along the path or at the target itself.
+	fn inside_for_write(&self, name: &str) -> io::Result<PathBuf> {
+		fs::create_dir_all(&self.root)?;
+		let canon_root = self.root.canonicalize()?;
+		let relative = Path::new(name);
+		let mut cur = canon_root.clone();
+		let mut components = relative.components().peekable();
+		while let Some(c) = components.next() {
+			let Component::Normal(part) = c else {
+				return Err(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					format!("{name} is not a file in Carly's workspace"),
+				));
+			};
+			cur.push(part);
+			let is_leaf = components.peek().is_none();
+			match fs::symlink_metadata(&cur) {
+				Ok(meta) if meta.file_type().is_symlink() => {
+					return Err(io::Error::new(
+						io::ErrorKind::PermissionDenied,
+						format!("{name} is a symlink outside Carly's workspace"),
+					));
+				},
+				Ok(meta) if !is_leaf && !meta.is_dir() => {
+					return Err(io::Error::new(
+						io::ErrorKind::NotADirectory,
+						format!("{} is not a directory", cur.display()),
+					));
+				},
+				Ok(_) => {},
+				Err(e) if e.kind() == io::ErrorKind::NotFound && !is_leaf => {
+					fs::create_dir(&cur)?;
+				},
+				Err(e) if e.kind() == io::ErrorKind::NotFound && is_leaf => {},
+				Err(e) => return Err(e),
+			}
+			if !is_leaf {
+				let resolved = cur.canonicalize()?;
+				if !resolved.starts_with(&canon_root) {
+					return Err(io::Error::new(
+						io::ErrorKind::PermissionDenied,
+						format!("{name} escapes Carly's workspace"),
+					));
+				}
+			}
+		}
+		Ok(cur)
+	}
+}
+
+/// Reads a regular file up to [`MAX_READ_BYTES`] bytes as UTF-8.
+fn read_bounded_file(path: &Path) -> io::Result<String> {
+	let meta = fs::symlink_metadata(path)?;
+	if meta.file_type().is_symlink() || !meta.is_file() {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+	}
+	let file = File::open(path)?;
+	let mut buf = Vec::new();
+	file.take(MAX_READ_BYTES + 1).read_to_end(&mut buf)?;
+	if buf.len() as u64 > MAX_READ_BYTES {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			format!("file exceeds {MAX_READ_BYTES} bytes"),
+		));
+	}
+	String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Whether a workspace file says anything: a line that is not blank, a
@@ -431,6 +526,9 @@ fn clip(text: &str, max: usize) -> &str {
 /// reader never sees half a file.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 	let tmp = path.with_extension("md.tmp");
+	if fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+		return Err(io::Error::new(io::ErrorKind::PermissionDenied, "temporary file is a symlink"));
+	}
 	fs::write(&tmp, text)?;
 	fs::rename(&tmp, path)
 }
@@ -563,5 +661,47 @@ mod tests {
 		for escape in ["../settings.json", "/etc/passwd", ""] {
 			assert!(ws.read(escape, 1, 5).is_err(), "{escape} must stay outside");
 		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn read_and_write_reject_symlink_escapes_and_oversized_files() {
+		let (dir, ws) = workspace();
+		let outside_dir = dir.path().join("outside");
+		fs::create_dir_all(&outside_dir).unwrap();
+		let secret = outside_dir.join("secret.txt");
+		fs::write(&secret, "secret-outside-carly-workspace\n").unwrap();
+
+		// File symlink inside workspace pointing outside
+		std::os::unix::fs::symlink(&secret, ws.root().join("note.md")).unwrap();
+		assert!(ws.read("note.md", 1, 10).is_err());
+
+		// Directory symlink inside workspace pointing outside
+		std::os::unix::fs::symlink(&outside_dir, ws.root().join("linked")).unwrap();
+		assert!(ws.read("linked/secret.txt", 1, 10).is_err());
+
+		// Write target replaced by symlink pointing outside
+		fs::remove_file(ws.root().join(MEMORY)).unwrap();
+		std::os::unix::fs::symlink(&secret, ws.root().join(MEMORY)).unwrap();
+		assert!(
+			ws.write(Target::Memory, "overwrite", Mode::Replace, &at("2026-10-03T09:00:00"))
+				.is_err()
+		);
+		assert_eq!(fs::read_to_string(&secret).unwrap(), "secret-outside-carly-workspace\n");
+
+		// Daily directory replaced by symlink pointing outside
+		let daily_dir = ws.root().join(DAILY);
+		let _ = fs::remove_dir_all(&daily_dir);
+		std::os::unix::fs::symlink(&outside_dir, &daily_dir).unwrap();
+		assert!(
+			ws.write(Target::Daily, "escape", Mode::Append, &at("2026-10-03T09:00:00"))
+				.is_err()
+		);
+		assert!(!outside_dir.join("2026-10-03.md").exists());
+
+		// Oversized file is rejected
+		let big = ws.root().join("big.md");
+		fs::write(&big, vec![b'a'; (MAX_READ_BYTES as usize) + 1]).unwrap();
+		assert!(ws.read("big.md", 1, 10).is_err());
 	}
 }
