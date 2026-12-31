@@ -30,7 +30,8 @@ impl Drive {
 	/// # Errors
 	/// What the model got wrong, worded for it (the call's error result): an
 	/// `action` other than `ask`, `reply` or `propose`, an empty `text` where
-	/// it is the message, a `propose` without a `command`.
+	/// it is the message, a `propose` without a `command`, or a `command`
+	/// containing control or invisible/bidi formatting characters.
 	pub fn parse(args: &Value) -> Result<Self, String> {
 		let field = |key: &str| {
 			args
@@ -52,7 +53,7 @@ impl Drive {
 				if command.is_empty() {
 					return Err(String::from("`propose` needs the `command` to run"));
 				}
-				if command.chars().any(is_unsafe_command_char) {
+				if command.chars().any(is_unsafe_terminal_char) {
 					return Err(String::from(
 						"`propose` `command` must be a single plain line with no control characters",
 					));
@@ -64,13 +65,15 @@ impl Drive {
 	}
 }
 
-/// Control characters (CR, LF, ESC, NUL, C1) and Unicode bidi overrides that
-/// can spoof terminal previews or inject extra lines into `--out`.
-const fn is_unsafe_command_char(c: char) -> bool {
+/// Control characters (CR, LF, ESC, NUL, C1) and invisible/bidi formatting
+/// characters (matching `stencil_term::status::invisible`) that can spoof
+/// terminal previews or inject extra lines into `--out`.
+pub(crate) const fn is_unsafe_terminal_char(c: char) -> bool {
 	c.is_control()
 		|| matches!(
 			c,
-			'\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+			'\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+				| '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
 		)
 }
 

@@ -141,17 +141,21 @@ fn end(text: String, width: usize) -> String {
 	cut
 }
 
-/// Escapes terminal control characters and Unicode bidi overrides so
-/// model-supplied text cannot spoof lines or inject escape sequences.
+/// Escapes terminal control characters and invisible/bidi formatting
+/// characters so model-supplied text cannot spoof lines or inject escape
+/// sequences. When `allow_newlines` is true, `\n`, `\t`, and CRLF line endings
+/// are preserved for multi-line replies.
 fn sanitize(text: &str, allow_newlines: bool) -> String {
 	let mut out = String::with_capacity(text.len());
-	for c in text.chars() {
-		let keep_newline = allow_newlines && c == '\n';
-		let bidi = matches!(
-			c,
-			'\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-		);
-		if !keep_newline && (c.is_control() || bidi) {
+	let mut chars = text.chars().peekable();
+	while let Some(c) = chars.next() {
+		if allow_newlines && c == '\r' && chars.peek() == Some(&'\n') {
+			chars.next();
+			out.push('\n');
+			continue;
+		}
+		let keep_whitespace = allow_newlines && matches!(c, '\n' | '\t');
+		if !keep_whitespace && crate::drive::is_unsafe_terminal_char(c) {
 			for escaped in c.escape_default() {
 				out.push(escaped);
 			}
@@ -183,9 +187,30 @@ mod tests {
 		assert!(rendered.contains("Second line"));
 
 		let reply = printer
-			.line(&Entry::Reply(String::from("ok\x1b[31m\u{202e}spoof")))
+			.line(&Entry::Reply(String::from("Use:\r\n\tmake all\x1b[31m\u{202e}spoof")))
 			.unwrap();
 		assert!(!reply.contains('\x1b'));
 		assert!(!reply.contains('\u{202e}'));
+		assert!(reply.contains("Use:\n\tmake all"), "{reply:?}");
+
+		let mut ask = Ask::new();
+		ask.live.steps.push(crate::transcript::Step {
+			id:     String::from("1"),
+			name:   String::from("read"),
+			intent: String::new(),
+			target: String::from("a.rs\x1b[2K\rspoof"),
+			state:  crate::transcript::StepState::Running,
+		});
+		ask.live.text = String::from("ok\x1b[31m\rline");
+		ask.live.stream = Some(crate::transcript::Stream::Text);
+		let rendered_status = status(&ask, 120);
+		let stripped = rendered_status
+			.replace(ERASE, "")
+			.replace("\x1b[1m", "")
+			.replace("\x1b[2m", "")
+			.replace("\x1b[0m", "");
+		assert!(!stripped.contains('\x1b'), "{rendered_status:?}");
+		assert!(!stripped.contains('\r'), "{rendered_status:?}");
+		assert!(stripped.contains("\\u{1b}") && stripped.contains("\\r"), "{rendered_status:?}");
 	}
 }
