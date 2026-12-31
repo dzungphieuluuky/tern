@@ -124,6 +124,7 @@ fn apply(job: &Path) -> Result<Vec<PathBuf>, Stop> {
 				why = stencil_i18n::Arg::display(&why),
 			)
 		})?;
+	preflight_manifest(job, &manifest)?;
 	let home = crate::session::home_dir();
 	let dests = destinations(&home, &manifest.checkouts)?;
 	if manifest.github {
@@ -641,7 +642,7 @@ fn arrive(
 		.collect();
 	let mut panes = BTreeMap::new();
 	for pane in &manifest.panes {
-		let cwd = match environment_pane_dir(&pane.dir, &manifest.checkouts, dests)? {
+		let cwd = match environment_pane_dir(home, &pane.dir, &manifest.checkouts, dests)? {
 			Some(cwd) => cwd,
 			None => pane_dir(home, &pane.dir),
 		};
@@ -842,16 +843,47 @@ fn job_file(job: &Path, name: &str) -> Result<PathBuf, String> {
 	Ok(job.join(name))
 }
 
+/// Validates pure manifest fields (filenames and git arguments) before
+/// creating destinations or mutating Git configuration.
+fn preflight_manifest(job: &Path, manifest: &Manifest) -> Result<(), String> {
+	for checkout in &manifest.checkouts {
+		let _ = job_file(job, &checkout.bundle)?;
+		if let Some(remote) = &checkout.remote {
+			validate_git_arg("remote name", &remote.name)?;
+			validate_remote_url(&remote.url)?;
+		}
+		if let Some(branch) = &checkout.branch {
+			validate_git_arg("branch", branch)?;
+		}
+		if let Some(head) = &checkout.head {
+			validate_git_arg("head", head)?;
+		}
+		if let Some(merge) = &checkout.merge {
+			validate_git_arg("merge ref", merge)?;
+		}
+		validate_git_arg("worktree", &checkout.worktree)?;
+		validate_git_arg("index", &checkout.index)?;
+	}
+	for conversation in &manifest.conversations {
+		let _ = job_file(job, &conversation.archive)?;
+	}
+	Ok(())
+}
+
 /// Rejects empty, NUL-containing, or option-like (`-...`) git arguments.
 fn validate_git_arg(kind: &str, value: &str) -> Result<(), String> {
 	if value.is_empty() || value.starts_with('-') || value.contains('\0') {
+		if kind == "remote url" {
+			return Err(format!("invalid git {kind}"));
+		}
 		return Err(format!("invalid git {kind}: {value:?}"));
 	}
 	Ok(())
 }
 
 /// Allows standard remote git URLs (`https://`, `http://`, `ssh://`, `git://`,
-/// or SCP-style `user@host:path`) and rejects flags or exotic transports.
+/// or SCP-style `[user@]host:path`) and rejects flags or exotic transports.
+/// Errors omit the raw URL so embedded credentials are never logged.
 fn validate_remote_url(url: &str) -> Result<(), String> {
 	validate_git_arg("remote url", url)?;
 	if ["https://", "http://", "ssh://", "git://"]
@@ -861,47 +893,67 @@ fn validate_remote_url(url: &str) -> Result<(), String> {
 		return Ok(());
 	}
 	if let Some((target, path)) = url.split_once(':')
-		&& let Some((user, host)) = target.split_once('@')
-		&& !user.is_empty()
-		&& !host.is_empty()
-		&& !host.starts_with('-')
+		&& !target.is_empty()
+		&& !target.starts_with('-')
 		&& !path.is_empty()
 		&& !path.starts_with(':')
+		&& !path.starts_with("//")
 		&& !target.contains('/')
 		&& !target.chars().any(char::is_whitespace)
 	{
-		return Ok(());
+		let host = match target.split_once('@') {
+			Some((user, host)) if !user.is_empty() => host,
+			Some(_) => return Err(String::from("unsupported git remote url")),
+			None => target,
+		};
+		if !host.is_empty() && !host.starts_with('-') {
+			return Ok(());
+		}
 	}
-	Err(format!("unsupported git remote url: {url:?}"))
+	Err(String::from("unsupported git remote url"))
 }
 
-/// Resolves an absolute `pane.dir` inside a prepared/environment checkout,
-/// rejecting traversal segments and escaping symlinks.
+/// Resolves an absolute or `~/…` `pane.dir` inside a prepared/environment
+/// checkout, rejecting traversal segments and escaping symlinks.
 fn environment_pane_dir(
+	home: &Path,
 	dir: &str,
 	checkouts: &[Checkout],
 	dests: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
-	if !dir.starts_with('/') {
+	let expanded = if dir == "~" {
+		home.to_path_buf()
+	} else if let Some(rest) = dir.strip_prefix("~/") {
+		if rest.contains('\0')
+			|| rest.is_empty()
+			|| rest
+				.split('/')
+				.any(|part| part.is_empty() || part == "." || part == "..")
+		{
+			return Err(format!("unsafe pane directory: {dir:?}"));
+		}
+		home.join(rest)
+	} else if dir.starts_with('/') {
+		let trimmed = dir.trim_start_matches('/');
+		if dir.contains('\0')
+			|| trimmed.is_empty()
+			|| trimmed
+				.split('/')
+				.any(|part| part.is_empty() || part == "." || part == "..")
+		{
+			return Err(format!("unsafe pane directory: {dir:?}"));
+		}
+		PathBuf::from(dir)
+	} else {
 		return Ok(None);
-	}
-	let trimmed = dir.trim_start_matches('/');
-	if dir.contains('\0')
-		|| trimmed.is_empty()
-		|| trimmed
-			.split('/')
-			.any(|part| part.is_empty() || part == "." || part == "..")
-	{
-		return Err(format!("unsafe pane directory: {dir:?}"));
-	}
-	let pane_path = Path::new(dir);
+	};
 	let Some(dest) = checkouts.iter().zip(dests).find_map(|(checkout, dest)| {
-		(checkout.environment.is_some() && pane_path.starts_with(dest)).then_some(dest)
+		(checkout.environment.is_some() && expanded.starts_with(dest)).then_some(dest)
 	}) else {
 		return Ok(None);
 	};
 	let canon_dest = dest.canonicalize().map_err(|e| e.to_string())?;
-	let relative = pane_path.strip_prefix(dest).map_err(|e| e.to_string())?;
+	let relative = expanded.strip_prefix(dest).map_err(|e| e.to_string())?;
 	let mut current = canon_dest.clone();
 	for component in relative.components() {
 		current.push(component);
@@ -915,7 +967,7 @@ fn environment_pane_dir(
 			return Err(format!("unsafe pane directory: {dir:?}"));
 		}
 	}
-	Ok(Some(pane_path.to_path_buf()))
+	Ok(Some(expanded))
 }
 
 /// Writes `landed` to `path` whole (a rename: the window never reads half).
@@ -1741,7 +1793,6 @@ mod tests {
 		gh.args(["auth", "login"]);
 		assert_eq!(describe(&gh), "gh auth");
 		assert_eq!(describe(&Command::new("git")), "git");
-		assert_eq!(describe(&Command::new("git")), "git");
 	}
 
 	#[test]
@@ -1800,21 +1851,29 @@ mod tests {
 			"git@host::bad",
 		] {
 			let mut warnings = Vec::new();
+			let err = rebuild(&job, &base(bad_url, "origin"), &dest, &mut warnings)
+				.expect_err(&format!("{bad_url:?} must be rejected"));
+			let Stop::Failed(msg) = err else {
+				panic!("expected Stop::Failed for {bad_url:?}, got {err:?}");
+			};
 			assert!(
-				rebuild(&job, &base(bad_url, "origin"), &dest, &mut warnings).is_err(),
-				"{bad_url:?}"
+				msg.contains("git remote url"),
+				"expected remote url validation error for {bad_url:?}, got: {msg}"
 			);
+			assert!(!msg.contains(bad_url), "error must not echo raw remote url: {msg}");
 		}
 		let mut warnings = Vec::new();
-		assert!(
-			rebuild(
-				&job,
-				&base(concat!("https", "://example.invalid/repo.git"), "--origin"),
-				&dest,
-				&mut warnings
-			)
-			.is_err()
-		);
+		let err = rebuild(
+			&job,
+			&base(concat!("https", "://example.invalid/repo.git"), "--origin"),
+			&dest,
+			&mut warnings,
+		)
+		.expect_err("option-like remote name must be rejected");
+		let Stop::Failed(msg) = err else {
+			panic!("expected Stop::Failed, got {err:?}");
+		};
+		assert!(msg.contains("remote name"), "expected remote name error, got: {msg}");
 		assert!(
 			validate_remote_url(concat!(
 				"https",
@@ -1826,6 +1885,7 @@ mod tests {
 		assert!(validate_remote_url("ssh://git@github.com/stencil-hq/tern.git").is_ok());
 		assert!(validate_remote_url("git://example.invalid/repo.git").is_ok());
 		assert!(validate_remote_url("git@github.com:stencil-hq/tern.git").is_ok());
+		assert!(validate_remote_url("git.example.com:team/repo.git").is_ok());
 		assert!(validate_git_arg("branch", "--all").is_err());
 		assert!(validate_git_arg("worktree", "-u").is_err());
 	}
