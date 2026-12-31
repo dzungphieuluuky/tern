@@ -210,7 +210,6 @@ mod tests {
 	fn main_objects_are_not_qualified() {
 		assert_eq!(ObjectId::main("t").sql(), r#""t""#);
 		assert_eq!(ObjectId::new("aux", "t").sql(), r#""aux"."t""#);
-		assert_eq!(ObjectId::new("aux", "t").sql(), r#""aux"."t""#);
 	}
 
 	#[test]

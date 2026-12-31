@@ -1421,17 +1421,18 @@ impl Conn {
 				continue;
 			}
 			let format_pk = |v: &str| {
-				if f.is_text() {
-					ident::string(v)
+				let value = if f.is_text() {
+					Value::Text(v.to_owned())
 				} else if let Ok(i) = v.parse::<i64>() {
-					i.to_string()
+					Value::Integer(i)
 				} else if let Ok(n) = v.parse::<f64>()
 					&& n.is_finite()
 				{
-					crate::sqlite::value::real_text(n)
+					Value::Real(n)
 				} else {
-					ident::string(v)
-				}
+					Value::Text(v.to_owned())
+				};
+				ident::literal(&value)
 			};
 			if single_pk == Some(f.name.as_str()) {
 				fields.push(ident::quote(&f.name));
@@ -1891,6 +1892,7 @@ mod tests {
 			Collations, Conn, EditColumn, NewEncoding, ObjectKind, OpenOptions, Source, Target,
 			coerce_edit, default_alias,
 		},
+		ident,
 		schema::Field,
 	};
 
@@ -2654,9 +2656,9 @@ mod tests {
 				Some("1, NULL); CREATE TABLE injected2(a INT); --"),
 			)
 			.unwrap();
-		assert!(
-			!num_sql.contains("CREATE TABLE injected2")
-				|| num_sql.contains("'1, NULL); CREATE TABLE injected2(a INT); --'")
+		assert_eq!(
+			num_sql,
+			r#"INSERT INTO "main"."nums"("id","v") VALUES ('1, NULL); CREATE TABLE injected2(a INT); --',NULL);"#
 		);
 		assert!(conn.execute(&num_sql, Source::App).is_err());
 		assert!(
@@ -2664,8 +2666,11 @@ mod tests {
 				.execute("INSERT INTO injected2(a) VALUES (1);", Source::App)
 				.is_err()
 		);
+	}
 
-		use crate::sqlite::ident;
+	#[test]
+	fn bracket_quoting_escapes_closing_bracket_in_ddl() {
+		let mut conn = memory("");
 		let prev = ident::quotes();
 		ident::set_quotes(ident::Quotes::Brackets);
 		let quoted = ident::quote("a]b");
