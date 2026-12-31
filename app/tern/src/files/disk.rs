@@ -204,6 +204,20 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
 	options.open(path)
 }
 
+/// Opens `path` for writing without blocking on a FIFO, verifying the opened
+/// descriptor is a regular file.
+fn open_write_regular(path: &Path) -> io::Result<File> {
+	let mut options = OpenOptions::new();
+	options.write(true);
+	#[cfg(unix)]
+	options.custom_flags(libc::O_NONBLOCK);
+	let file = options.open(path)?;
+	if !file.metadata()?.is_file() {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "target is not a regular file"));
+	}
+	Ok(file)
+}
+
 impl Blocks {
 	/// Opens `path` for reading; its stat is the open file's.
 	pub fn open(path: &Path) -> io::Result<(Self, Stat)> {
@@ -464,6 +478,7 @@ pub fn save<'a>(
 			}
 			return Ok(written);
 		}
+		file.sync_all()?;
 		drop(file);
 		replace(&temp, &target, how)?;
 		sync_dir(dir);
@@ -497,7 +512,7 @@ fn in_place<'a>(
 	target: &Path,
 	pieces: impl IntoIterator<Item = Cow<'a, [u8]>>,
 ) -> io::Result<Written> {
-	let file = OpenOptions::new().write(true).open(target)?;
+	let file = open_write_regular(target)?;
 	let (len, hash) = write_blocks(&file, pieces)?;
 	file.set_len(len)?;
 	file.sync_all()?;
@@ -506,9 +521,8 @@ fn in_place<'a>(
 
 /// Rewrites `target` in place from the already-written temporary `file`.
 fn in_place_from_temp(target: &Path, file: &mut File, len: u64, hash: u64) -> io::Result<Written> {
-	use std::io::Seek as _;
-	file.seek(io::SeekFrom::Start(0))?;
-	let mut dest = OpenOptions::new().write(true).open(target)?;
+	file.rewind()?;
+	let mut dest = open_write_regular(target)?;
 	io::copy(file, &mut dest)?;
 	dest.set_len(len)?;
 	dest.sync_all()?;
@@ -608,7 +622,7 @@ fn attributes(source: &File, dest: &File) -> bool {
 	let mut value = Vec::new();
 	names[..size]
 		.split(|&b| b == 0)
-		.filter(|n| !n.is_empty())
+		.filter(|n| !n.is_empty() && *n != b"security.capability")
 		.all(|name| {
 			let Ok(name) = std::ffi::CString::new(name) else {
 				return false;
@@ -830,12 +844,43 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn carry_over_rejects_fifo_without_blocking() {
-		use std::ffi::CString;
+		use std::{ffi::CString, sync::mpsc, time::Duration};
 		let dir = tempfile::tempdir().unwrap();
-		let fifo = dir.path().join("pipe");
-		let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-		assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+		let path = dir.path().join("target.txt");
+		std::fs::write(&path, "old").unwrap();
+		let path_for_thread = path.clone();
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			let swapped = path_for_thread.clone();
+			let result = save(
+				&path_for_thread,
+				std::iter::once_with(|| {
+					fs::remove_file(&swapped).unwrap();
+					let c_fifo = CString::new(swapped.as_os_str().as_encoded_bytes()).unwrap();
+					// SAFETY: `c_fifo` is a valid NUL-terminated path.
+					assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+					Cow::Borrowed(&b"new"[..])
+				}),
+			);
+			let _ = tx.send(result);
+		});
+		let result = rx
+			.recv_timeout(Duration::from_secs(5))
+			.expect("save() hung on swapped FIFO");
+		assert!(result.is_err());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn carry_over_strips_suid_and_sgid_bits() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let dir = tempfile::tempdir().unwrap();
+		let target = dir.path().join("tool");
+		std::fs::write(&target, "old").unwrap();
+		fs::set_permissions(&target, fs::Permissions::from_mode(0o6755)).unwrap();
 		let (_, temp) = temp_file(dir.path(), How::Replaced).unwrap();
-		assert!(!carry_over(&fifo, &temp));
+		assert!(carry_over(&target, &temp));
+		let mode = temp.metadata().unwrap().permissions().mode() & 0o7777;
+		assert_eq!(mode, 0o755);
 	}
 }
