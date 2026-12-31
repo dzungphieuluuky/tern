@@ -920,6 +920,12 @@ fn patch_worktree_map(
 	let mut state = BTreeMap::new();
 	for patch in patches {
 		let (source, target, source_mode, target_mode) = patch_sides(patch, reverse);
+		if let Some(source) = source {
+			validate_repo_path(source).map_err(ApplyFailure::into_error)?;
+		}
+		if let Some(target) = target {
+			validate_repo_path(target).map_err(ApplyFailure::into_error)?;
+		}
 		let Some(path) = source.or(target) else {
 			continue;
 		};
@@ -979,7 +985,7 @@ fn read_worktree_entry(
 	rela_path: &str,
 	index_mode: Mode,
 ) -> Result<Option<(Vec<u8>, Mode)>> {
-	let path = &repo.root().join(rela_path);
+	let path = &ensure_no_symlink_ancestors(repo.root(), rela_path)?;
 	let metadata = match fs::symlink_metadata(path) {
 		Ok(metadata) => metadata,
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1147,6 +1153,35 @@ fn write_patch_worktree(
 	reverse: bool,
 	state: &BTreeMap<String, FileEntry>,
 ) -> Result<()> {
+	// Pre-validate every path before mutating the worktree so a patch cannot
+	// create a symlink and then traverse through it in a later hunk.
+	for patch in patches {
+		let (source, target, ..) = patch_sides(patch, reverse);
+		if let Some(source) = source {
+			validate_repo_path(source).map_err(ApplyFailure::into_error)?;
+			ensure_no_symlink_ancestors(repo.root(), source)?;
+		}
+		if let Some(target) = target {
+			validate_repo_path(target).map_err(ApplyFailure::into_error)?;
+			ensure_no_symlink_ancestors(repo.root(), target)?;
+			for ancestor in Path::new(target).ancestors().skip(1) {
+				let Some(ancestor_str) = ancestor.to_str() else {
+					continue;
+				};
+				if ancestor_str.is_empty() {
+					break;
+				}
+				if state
+					.get(ancestor_str)
+					.is_some_and(|entry| entry.mode == Mode::SYMLINK)
+				{
+					return Err(
+						ApplyFailure::Invalid(tr!("patch.unsafe_path", path = target)).into_error(),
+					);
+				}
+			}
+		}
+	}
 	for patch in patches {
 		let (source, target, ..) = patch_sides(patch, reverse);
 		if let Some(source) = source
@@ -1174,10 +1209,7 @@ fn write_worktree_entry(
 	entry: &FileEntry,
 ) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
-	if let Some(parent) = absolute.parent() {
-		fs::create_dir_all(parent)?;
-	}
+	let absolute = ensure_parent_dirs_no_symlinks(repo.root(), path)?;
 	let bytes = blob_bytes(gix_repo, entry.id)?;
 	if entry.mode == Mode::SYMLINK {
 		let _ = fs::remove_file(&absolute);
@@ -1189,6 +1221,9 @@ fn write_worktree_entry(
 		#[cfg(not(unix))]
 		fs::write(&absolute, bytes)?;
 		return Ok(());
+	}
+	if fs::symlink_metadata(&absolute).is_ok_and(|meta| meta.file_type().is_symlink()) {
+		fs::remove_file(&absolute)?;
 	}
 	fs::write(&absolute, filter.git_to_worktree(path, bytes)?)?;
 	#[cfg(unix)]
@@ -1206,7 +1241,7 @@ fn write_worktree_entry(
 
 fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
+	let absolute = ensure_no_symlink_ancestors(repo.root(), path)?;
 	match fs::remove_file(&absolute) {
 		Ok(()) => {},
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1225,14 +1260,95 @@ fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	Ok(())
 }
 
+/// Verifies that no existing ancestor directory of `rela_path` inside `root`
+/// is a symlink or resolves outside `root`, returning `root.join(rela_path)`.
+fn ensure_no_symlink_ancestors(root: &Path, rela_path: &str) -> Result<PathBuf> {
+	let canon_root = root.canonicalize()?;
+	let mut current = root.to_path_buf();
+	let mut components = Path::new(rela_path).components().peekable();
+	while let Some(component) = components.next() {
+		let Component::Normal(part) = component else {
+			return Err(
+				ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
+			);
+		};
+		current.push(part);
+		if components.peek().is_none() {
+			break;
+		}
+		match fs::symlink_metadata(&current) {
+			Ok(meta) if meta.file_type().is_symlink() => {
+				return Err(
+					ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
+				);
+			},
+			Ok(_) => {
+				let resolved = current.canonicalize()?;
+				if !resolved.starts_with(&canon_root) {
+					return Err(
+						ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
+					);
+				}
+			},
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+			Err(err) => return Err(err.into()),
+		}
+	}
+	Ok(root.join(rela_path))
+}
+
+/// Creates missing parent directories for `rela_path` under `root` one
+/// component at a time while rejecting any symlink ancestor.
+fn ensure_parent_dirs_no_symlinks(root: &Path, rela_path: &str) -> Result<PathBuf> {
+	let canon_root = root.canonicalize()?;
+	let mut current = root.to_path_buf();
+	let mut components = Path::new(rela_path).components().peekable();
+	while let Some(component) = components.next() {
+		let Component::Normal(part) = component else {
+			return Err(
+				ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
+			);
+		};
+		current.push(part);
+		if components.peek().is_none() {
+			break;
+		}
+		match fs::symlink_metadata(&current) {
+			Ok(meta) if meta.file_type().is_symlink() => {
+				return Err(
+					ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
+				);
+			},
+			Ok(_) => {},
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&current)?,
+			Err(err) => return Err(err.into()),
+		}
+		let resolved = current.canonicalize()?;
+		if !resolved.starts_with(&canon_root) || !resolved.is_dir() {
+			return Err(
+				ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
+			);
+		}
+	}
+	Ok(root.join(rela_path))
+}
+
+fn is_dot_git_component(name: &str) -> bool {
+	let trimmed = name.trim_end_matches(['.', ' ']);
+	trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
+}
+
 fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
 	let candidate = PathBuf::from(path);
-	if candidate.is_absolute()
-		|| candidate.components().any(|component| {
-			matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))
-		})
-		|| path.is_empty()
-	{
+	if path.is_empty()
+		|| path.contains('\0')
+		|| candidate.is_absolute()
+		|| candidate.components().any(|component| match component {
+			Component::Normal(part) => part.to_str().is_some_and(is_dot_git_component),
+			Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+				true
+			},
+		}) {
 		return Err(ApplyFailure::Invalid(tr!("patch.unsafe_path", path = path)));
 	}
 	Ok(())
@@ -1847,5 +1963,63 @@ mod tests {
 			.data
 			.clone();
 		assert_eq!(staged_blob, b"utf8 replacement\n");
+		assert_eq!(staged_blob, b"utf8 replacement\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn apply_patch_blocks_symlink_escape_dotgit_writes_and_symlink_overwrite() {
+		let dir = TempDir::new().expect("tempdir");
+		let outside = TempDir::new().expect("outside tempdir");
+		git(dir.path(), &["init", "-b", "main"]);
+		let repo = GitRepo::require(dir.path()).expect("open repo");
+
+		// 1. Symlink created in the same patch cannot be traversed into
+		//    outside_dir
+		let patch_escape = format!(
+			"diff --git a/esc b/esc\nnew file mode 120000\n--- /dev/null\n+++ b/esc\n@@ -0,0 +1 \
+			 @@\n+{}\n\\ No newline at end of file\ndiff --git a/esc/pwned.txt b/esc/pwned.txt\nnew \
+			 file mode 100644\n--- /dev/null\n+++ b/esc/pwned.txt\n@@ -0,0 +1 @@\n+escaped\n",
+			outside.path().display()
+		);
+		assert!(
+			repo
+				.apply_patch(&patch_escape, &ApplyOptions::default())
+				.is_err()
+		);
+		assert!(!outside.path().join("pwned.txt").exists());
+
+		// 2. Direct .git/hooks/pre-commit write is rejected
+		let patch_hook = "diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\nnew file mode \
+		                  100755\n--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1,2 \
+		                  @@\n+#!/bin/sh\n+echo pwned\n";
+		assert!(
+			repo
+				.apply_patch(patch_hook, &ApplyOptions::default())
+				.is_err()
+		);
+		assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+
+		// 3. Changing an existing symlink to a regular file replaces the symlink
+		//    instead of overwriting its target
+		let outside_target = outside.path().join("victim.txt");
+		fs::write(&outside_target, "untouched\n").unwrap();
+		std::os::unix::fs::symlink(&outside_target, dir.path().join("link.txt")).unwrap();
+		let patch_symlink = format!(
+			"diff --git a/link.txt b/link.txt\nold mode 120000\nnew mode 100644\n--- a/link.txt\n+++ \
+			 b/link.txt\n@@ -1 +1 @@\n-{}\n\\ No newline at end of file\n+overwritten\n",
+			outside_target.display()
+		);
+		repo
+			.apply_patch(&patch_symlink, &ApplyOptions::default())
+			.expect("replace symlink with regular file");
+		assert_eq!(fs::read_to_string(&outside_target).unwrap(), "untouched\n");
+		assert!(
+			!fs::symlink_metadata(dir.path().join("link.txt"))
+				.unwrap()
+				.file_type()
+				.is_symlink()
+		);
+		assert_eq!(fs::read_to_string(dir.path().join("link.txt")).unwrap(), "overwritten\n");
 	}
 }
