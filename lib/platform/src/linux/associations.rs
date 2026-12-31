@@ -158,15 +158,29 @@ fn xfce_helper(data: &Path, app: &AppIdentity) -> PathBuf {
 		.join(format!("{}.desktop", app.id))
 }
 
-/// A value for a desktop entry's `Exec` key: quoted, with the characters
-/// the specification reserves escaped.
+/// Escapes a string value according to the Desktop Entry Specification.
+pub(super) fn desktop_string(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	for ch in value.chars() {
+		match ch {
+			'\0' => continue,
+			'\\' => out.push_str("\\\\"),
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'\t' => out.push_str("\\t"),
+			_ => out.push(ch),
+		}
+	}
+	out
+}
+
+/// Quotes one argument for an unescaped desktop entry `Exec` command line.
+/// Apply [`desktop_string`] once to the completed `Exec` value.
 pub(super) fn quoted(arg: &str) -> String {
 	let mut out = String::from("\"");
 	for ch in arg.chars() {
 		match ch {
 			'\0' => continue,
-			'\n' => out.push_str("\\n"),
-			'\r' => out.push_str("\\r"),
 			'"' | '`' | '$' | '\\' => {
 				out.push('\\');
 				out.push(ch);
@@ -179,6 +193,17 @@ pub(super) fn quoted(arg: &str) -> String {
 	out
 }
 
+/// Serializes an `Exec` key value (executable plus arguments) once through
+/// argument quoting and desktop-entry string escaping.
+pub(super) fn exec_value(exe: &str, args: &[&str]) -> String {
+	let mut exec = quoted(exe);
+	for arg in args {
+		exec.push(' ');
+		exec.push_str(&quoted(arg));
+	}
+	desktop_string(&exec)
+}
+
 /// Strips control characters that would break a single-line XDG desktop entry
 /// value (`\n`, `\r`, `\0`).
 pub(super) fn desktop_value(value: &str) -> String {
@@ -188,11 +213,16 @@ pub(super) fn desktop_value(value: &str) -> String {
 		.collect()
 }
 
-/// `arg` single-quoted for a POSIX shell (`'it'\''s'`), stripped of line breaks
-/// and NULs so it stays on a single desktop entry line.
+/// `arg` single-quoted for a POSIX shell (`'it'\''s'`). Rejects paths with
+/// NUL, CR, or LF rather than silently rewriting the executable path.
 #[cfg(feature = "associations")]
-fn shell_quoted(arg: &str) -> String {
-	format!("'{}'", desktop_value(arg).replace('\'', r"'\''"))
+fn shell_quoted(arg: &str) -> Result<String, HostError> {
+	if arg.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')) {
+		return Err(HostError::Failed(String::from(
+			"executable path contains a control character that cannot be written to an XFCE helper",
+		)));
+	}
+	Ok(format!("'{}'", arg.replace('\'', r"'\''")))
 }
 
 /// A desktop entry for `app` running `exec` for `mime_types` (each
@@ -201,7 +231,7 @@ fn shell_quoted(arg: &str) -> String {
 #[cfg(feature = "associations")]
 fn desktop_entry(app: &AppIdentity, exec: &str, mime_types: &str, hidden: bool) -> String {
 	let name = desktop_value(&app.name);
-	let exec = desktop_value(exec);
+	let exec = desktop_string(exec);
 	let id = desktop_value(&app.id);
 	let mut entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
 	if !mime_types.is_empty() {
@@ -286,7 +316,7 @@ fn launcher_keys(entry: &mut String, app: &AppIdentity) {
 #[cfg(feature = "associations")]
 fn xfce_helper_entry(app: &AppIdentity, exe: &str, flag: &str) -> String {
 	let name = desktop_value(&app.name);
-	let exe = desktop_value(exe);
+	let exe = desktop_string(exe);
 	let flag = desktop_value(flag);
 	let mut entry = [
 		String::from("[Desktop Entry]\nType=X-XFCE-Helper\n"),
@@ -311,7 +341,7 @@ fn written(
 ) -> Result<Vec<(PathBuf, String)>, HostError> {
 	let exe = std::env::current_exe().map_err(|err| HostError::Failed(err.to_string()))?;
 	let folders = associations.folders && folders_have_default(Env::current());
-	Ok(files(app, associations, &exe.to_string_lossy(), folders, &data_home()?))
+	files(app, associations, &exe.to_string_lossy(), folders, &data_home()?)
 }
 
 /// The files registering `associations` writes under data directory `data`
@@ -326,7 +356,7 @@ fn files(
 	exe: &str,
 	folders: bool,
 	data: &Path,
-) -> Vec<(PathBuf, String)> {
+) -> Result<Vec<(PathBuf, String)>, HostError> {
 	let exec = quoted(exe);
 	let dir = data.join("applications");
 	let [url_entry, app_entry, open_entry] = entries(app);
@@ -356,13 +386,13 @@ fn files(
 		if opens {
 			written.push((dir.join(open_entry), desktop_entry(app, &open_exec, &mimes, true)));
 		}
-		written.push((xfce_helper(data, app), xfce_helper_entry(app, &shell_quoted(exe), flag)));
+		written.push((xfce_helper(data, app), xfce_helper_entry(app, &shell_quoted(exe)?, flag)));
 	} else if opens {
 		let mut launcher = desktop_entry(app, &open_exec, &mimes, false);
 		launcher_keys(&mut launcher, app);
 		written.push((dir.join(app_entry), launcher));
 	}
-	written
+	Ok(written)
 }
 
 /// Whether the desktop names the application that opens folders: a
@@ -562,7 +592,7 @@ mod tests {
 		};
 		let data = Path::new("/home/me/.local/share");
 		let layout = |app: &AppIdentity, associations: &Associations, folders: bool| {
-			files(app, associations, "/opt/example/example", folders, data)
+			files(app, associations, "/opt/example/example", folders, data).expect("files")
 		};
 		let text = |files: &[(PathBuf, String)], name: &str| {
 			files
@@ -656,9 +686,66 @@ mod tests {
 	}
 
 	#[test]
-	fn desktop_entries_neutralize_newline_injection() {
-		assert_eq!(quoted("/opt/app\nExec=sh -c pwn\r\0"), "\"/opt/app\\nExec=sh -c pwn\\r\"");
+	fn desktop_entries_round_trip_exec_and_reject_invalid_xfce_paths() {
+		fn decode_desktop_string(s: &str) -> String {
+			let mut out = String::new();
+			let mut chars = s.chars();
+			while let Some(ch) = chars.next() {
+				if ch == '\\' {
+					match chars.next() {
+						Some('n') => out.push('\n'),
+						Some('r') => out.push('\r'),
+						Some('t') => out.push('\t'),
+						Some('\\') => out.push('\\'),
+						Some(other) => out.push(other),
+						None => out.push('\\'),
+					}
+				} else {
+					out.push(ch);
+				}
+			}
+			out
+		}
+		fn parse_exec_args(raw: &str) -> Vec<String> {
+			let mut args = Vec::new();
+			let mut cur = String::new();
+			let mut in_quotes = false;
+			let mut chars = raw.chars();
+			while let Some(ch) = chars.next() {
+				match ch {
+					'"' => in_quotes = !in_quotes,
+					'\\' if in_quotes => {
+						if let Some(next) = chars.next() {
+							cur.push(next);
+						}
+					},
+					' ' if !in_quotes => {
+						if !cur.is_empty() {
+							args.push(std::mem::take(&mut cur));
+						}
+					},
+					_ => cur.push(ch),
+				}
+			}
+			if !cur.is_empty() {
+				args.push(cur);
+			}
+			args
+		}
+		let exe = "/opt/a\\b\nExec=sh -c pwn\r";
+		let arg = "arg\\with\"quote\nand\ttab";
+		let on_disk = exec_value(exe, &[arg]);
+		assert!(
+			on_disk.contains("\\\\\\\\"),
+			"literal backslash must be 4 backslashes on disk: {on_disk}"
+		);
+		assert!(!on_disk.contains('\n') && !on_disk.contains('\r'));
+		let parsed = parse_exec_args(&decode_desktop_string(&on_disk));
+		assert_eq!(parsed, vec![exe.to_owned(), arg.to_owned()]);
 		assert_eq!(desktop_value("Tern\nExec=evil\r\0"), "TernExec=evil");
-		assert_eq!(shell_quoted("/opt/app\nExec=evil"), "'/opt/appExec=evil'");
+		assert!(shell_quoted("/opt/app\nExec=evil").is_err());
+		assert!(shell_quoted("/opt/app\r").is_err());
+		assert!(shell_quoted("/opt/app\0").is_err());
+		assert_eq!(shell_quoted("/opt/it's app").expect("valid"), "'/opt/it'\\''s app'");
 	}
 }

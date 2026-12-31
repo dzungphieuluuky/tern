@@ -152,8 +152,6 @@ pub fn reveal_path(desktop: Option<&Desktop>, path: &Path) -> Result<(), HostErr
 /// manager on the session bus.
 fn open_folder(path: &Path) -> Result<(), HostError> {
 	let folder = path.parent().unwrap_or(path);
-	let folder = std::path::absolute(folder)
-		.map_err(|err| HostError::Failed(format!("{}: {err}", folder.display())))?;
 	spawn("xdg-open", &[&folder.to_string_lossy()])
 }
 

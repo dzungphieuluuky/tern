@@ -10,7 +10,7 @@ use std::{
 
 use stencil_os::user::Env;
 
-use super::associations::{desktop_value, quoted};
+use super::associations::{desktop_value, exec_value};
 use crate::{Agent, AgentError, app_identity};
 
 /// `agent`'s autostart entry file.
@@ -26,11 +26,7 @@ fn entry_path(agent: &Agent) -> Result<PathBuf, AgentError> {
 /// The autostart entry named `name` running `exe` with `args`.
 fn entry(name: &str, exe: &str, args: &[&str]) -> String {
 	let name = desktop_value(name);
-	let mut exec = quoted(exe);
-	for arg in args {
-		exec.push(' ');
-		exec.push_str(&quoted(arg));
-	}
+	let exec = exec_value(exe, args);
 	// Kept short of a line: rustfmt's `format_strings` rewraps a longer
 	// literal and can split a `\n` into `\` + `n`, which wrote [`MALFORMED`].
 	format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n{LAST_LINES}")
