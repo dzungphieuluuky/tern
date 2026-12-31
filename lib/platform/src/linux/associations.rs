@@ -163,22 +163,36 @@ fn xfce_helper(data: &Path, app: &AppIdentity) -> PathBuf {
 pub(super) fn quoted(arg: &str) -> String {
 	let mut out = String::from("\"");
 	for ch in arg.chars() {
-		if matches!(ch, '"' | '`' | '$' | '\\') {
-			out.push('\\');
+		match ch {
+			'\0' => continue,
+			'\n' => out.push_str("\\n"),
+			'\r' => out.push_str("\\r"),
+			'"' | '`' | '$' | '\\' => {
+				out.push('\\');
+				out.push(ch);
+			},
+			'%' => out.push_str("%%"),
+			_ => out.push(ch),
 		}
-		if ch == '%' {
-			out.push('%');
-		}
-		out.push(ch);
 	}
 	out.push('"');
 	out
 }
 
-/// `arg` single-quoted for a POSIX shell (`'it'\''s'`).
+/// Strips control characters that would break a single-line XDG desktop entry
+/// value (`\n`, `\r`, `\0`).
+pub(super) fn desktop_value(value: &str) -> String {
+	value
+		.chars()
+		.filter(|&ch| !matches!(ch, '\0' | '\r' | '\n'))
+		.collect()
+}
+
+/// `arg` single-quoted for a POSIX shell (`'it'\''s'`), stripped of line breaks
+/// and NULs so it stays on a single desktop entry line.
 #[cfg(feature = "associations")]
 fn shell_quoted(arg: &str) -> String {
-	format!("'{}'", arg.replace('\'', r"'\''"))
+	format!("'{}'", desktop_value(arg).replace('\'', r"'\''"))
 }
 
 /// A desktop entry for `app` running `exec` for `mime_types` (each
@@ -186,17 +200,20 @@ fn shell_quoted(arg: &str) -> String {
 /// launchers and leaves the window class to the launcher.
 #[cfg(feature = "associations")]
 fn desktop_entry(app: &AppIdentity, exec: &str, mime_types: &str, hidden: bool) -> String {
-	let mut entry = format!("[Desktop Entry]\nType=Application\nName={}\nExec={exec}\n", app.name);
+	let name = desktop_value(&app.name);
+	let exec = desktop_value(exec);
+	let id = desktop_value(&app.id);
+	let mut entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
 	if !mime_types.is_empty() {
-		let _ = writeln!(entry, "MimeType={mime_types}");
+		let _ = writeln!(entry, "MimeType={}", desktop_value(mime_types));
 	}
 	if app.icon.is_some() {
-		let _ = writeln!(entry, "Icon={}", app.id);
+		let _ = writeln!(entry, "Icon={id}");
 	}
 	if hidden {
 		entry.push_str("NoDisplay=true\n");
 	} else {
-		let _ = writeln!(entry, "StartupWMClass={}", app.id);
+		let _ = writeln!(entry, "StartupWMClass={id}");
 	}
 	entry.push_str("Terminal=false\n");
 	entry
@@ -253,13 +270,13 @@ fn launcher_keys(entry: &mut String, app: &AppIdentity) {
 	if !desktop.categories.is_empty() {
 		entry.push_str("Categories=");
 		for category in desktop.categories {
-			entry.push_str(category);
+			entry.push_str(&desktop_value(category));
 			entry.push(';');
 		}
 		entry.push('\n');
 	}
 	if let Some(flag) = desktop.command_flag {
-		let _ = writeln!(entry, "X-TerminalArgExec={flag}");
+		let _ = writeln!(entry, "X-TerminalArgExec={}", desktop_value(flag));
 	}
 }
 
@@ -268,7 +285,9 @@ fn launcher_keys(entry: &mut String, app: &AppIdentity) {
 /// it in the folder, and a command goes after `flag` as one argument.
 #[cfg(feature = "associations")]
 fn xfce_helper_entry(app: &AppIdentity, exe: &str, flag: &str) -> String {
-	let name = &app.name;
+	let name = desktop_value(&app.name);
+	let exe = desktop_value(exe);
+	let flag = desktop_value(flag);
 	let mut entry = [
 		String::from("[Desktop Entry]\nType=X-XFCE-Helper\n"),
 		format!("Name={name}\nX-XFCE-Category=TerminalEmulator\n"),
@@ -277,7 +296,7 @@ fn xfce_helper_entry(app: &AppIdentity, exe: &str, flag: &str) -> String {
 	]
 	.concat();
 	if app.icon.is_some() {
-		let _ = writeln!(entry, "Icon={}", app.id);
+		let _ = writeln!(entry, "Icon={}", desktop_value(&app.id));
 	}
 	entry.push_str("NoDisplay=true\n");
 	entry
@@ -634,5 +653,12 @@ mod tests {
 		let added_only = folders_have_default(env);
 		std::fs::remove_dir_all(&tmp).expect("cleanup");
 		assert!(!added_only, "an added association is no default");
+	}
+
+	#[test]
+	fn desktop_entries_neutralize_newline_injection() {
+		assert_eq!(quoted("/opt/app\nExec=sh -c pwn\r\0"), "\"/opt/app\\nExec=sh -c pwn\\r\"");
+		assert_eq!(desktop_value("Tern\nExec=evil\r\0"), "TernExec=evil");
+		assert_eq!(shell_quoted("/opt/app\nExec=evil"), "'/opt/appExec=evil'");
 	}
 }

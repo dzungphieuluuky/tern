@@ -209,11 +209,7 @@ impl Tool {
 				} else {
 					"--getopenfilename"
 				})];
-				args.push(if start.is_empty() {
-					String::from(".")
-				} else {
-					start
-				});
+				args.push(safe_kdialog_start(start));
 				if !directories {
 					args.push(kdialog_filters(&dialog.filters));
 					if dialog.multiple {
@@ -263,8 +259,11 @@ impl Tool {
 				args
 			},
 			Self::Kdialog => {
-				let mut args =
-					vec![String::from("--getsavefilename"), start, kdialog_filters(&dialog.filters)];
+				let mut args = vec![
+					String::from("--getsavefilename"),
+					safe_kdialog_start(start),
+					kdialog_filters(&dialog.filters),
+				];
 				if let Some(title) = &dialog.title {
 					args.extend([String::from("--title"), title.clone()]);
 				}
@@ -422,6 +421,17 @@ fn patterns(filter: &FileFilter) -> String {
 		.join(" ")
 }
 
+/// Ensures a positional `kdialog` starting path cannot be parsed as an option.
+fn safe_kdialog_start(start: String) -> String {
+	if start.is_empty() {
+		String::from(".")
+	} else if start.starts_with('-') {
+		format!("./{start}")
+	} else {
+		start
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -497,5 +507,13 @@ mod tests {
 		assert_eq!(kdialog_choice(1, 2, false), Some(1));
 		assert_eq!(kdialog_choice(2, 2, false), None);
 		assert_eq!(kdialog_choice(2, 3, false), Some(2));
+	}
+
+	#[test]
+	fn kdialog_start_prefixes_leading_dash_paths() {
+		assert_eq!(safe_kdialog_start(String::new()), ".");
+		assert_eq!(safe_kdialog_start(String::from("-evil/")), "./-evil/");
+		assert_eq!(safe_kdialog_start(String::from("--title/file.txt")), "./--title/file.txt");
+		assert_eq!(safe_kdialog_start(String::from("/tmp/-ok")), "/tmp/-ok");
 	}
 }
