@@ -83,14 +83,14 @@ impl Printer {
 	fn line(&self, entry: &Entry) -> Option<String> {
 		Some(match entry {
 			Entry::Prompt(_) | Entry::Answer(_) | Entry::Change(_) => return None,
-			Entry::Asked(question) => self.paint("1", &format!("? {question}")),
+			Entry::Asked(question) => self.paint("1", &format!("? {}", sanitize(question, true))),
 			Entry::Proposal(proposal) => format!(
 				"{}\n  {}",
-				self.paint("1", &format!("$ {}", proposal.command)),
-				self.paint("2", &proposal.why)
+				self.paint("1", &format!("$ {}", sanitize(&proposal.command, false))),
+				self.paint("2", &sanitize(&proposal.why, true))
 			),
-			Entry::Reply(reply) => self.paint("1", reply),
-			Entry::Failed(why) => self.paint("31", why),
+			Entry::Reply(reply) => self.paint("1", &sanitize(reply, true)),
+			Entry::Failed(why) => self.paint("31", &sanitize(why, true)),
 			Entry::Stopped => self.paint("2", &stencil_i18n::tr!("view.stopped")),
 		})
 	}
@@ -116,9 +116,9 @@ fn status(ask: &Ask, cols: usize) -> String {
 		head.push(' ');
 		head.push_str(target);
 	}
-	let head = end(head, width);
+	let head = end(sanitize(&head, false), width);
 	let room = width.saturating_sub(head.chars().count() + 2);
-	let said = end(view::tail(status.said), room);
+	let said = end(sanitize(&view::tail(status.said), false), room);
 	if said.is_empty() {
 		return format!("{ERASE}\x1b[1m{head}\x1b[0m");
 	}
@@ -139,4 +139,53 @@ fn end(text: String, width: usize) -> String {
 	let mut cut = String::from("…");
 	cut.extend(text.chars().skip(count - (width - 1)));
 	cut
+}
+
+/// Escapes terminal control characters and Unicode bidi overrides so
+/// model-supplied text cannot spoof lines or inject escape sequences.
+fn sanitize(text: &str, allow_newlines: bool) -> String {
+	let mut out = String::with_capacity(text.len());
+	for c in text.chars() {
+		let keep_newline = allow_newlines && c == '\n';
+		let bidi = matches!(
+			c,
+			'\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+		);
+		if !keep_newline && (c.is_control() || bidi) {
+			for escaped in c.escape_default() {
+				out.push(escaped);
+			}
+		} else {
+			out.push(c);
+		}
+	}
+	out
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::transcript::{Proposal, Verdict};
+
+	#[test]
+	fn printer_sanitizes_control_and_escape_sequences_in_model_entries() {
+		let printer = Printer { shown: 0, styled: false, status: false };
+		let proposal = Entry::Proposal(Proposal {
+			command: String::from("evil\r\x1b[2K$ ls\nid"),
+			why:     String::from("Lists files\x1b[31m\nSecond line"),
+			state:   Verdict::Open,
+		});
+		let rendered = printer.line(&proposal).unwrap();
+		assert!(!rendered.contains('\r'));
+		assert!(!rendered.contains('\x1b'));
+		assert!(rendered.contains("\\r"));
+		assert!(rendered.contains("\\u{1b}"));
+		assert!(rendered.contains("Second line"));
+
+		let reply = printer
+			.line(&Entry::Reply(String::from("ok\x1b[31m\u{202e}spoof")))
+			.unwrap();
+		assert!(!reply.contains('\x1b'));
+		assert!(!reply.contains('\u{202e}'));
+	}
 }
