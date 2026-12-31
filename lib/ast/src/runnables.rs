@@ -247,20 +247,21 @@ fn qualified_rust_path(mods: &[String], name: &str) -> String {
 #[cfg(native)]
 fn rust_main_command(file_path: Option<&Path>) -> String {
 	if let Some(path) = file_path {
-		let stem = path.file_stem().and_then(|s| s.to_str());
-		let parent = path
+		let flag = match path
 			.parent()
 			.and_then(|p| p.file_name())
-			.and_then(|s| s.to_str());
-		if let (Some(parent), Some(stem)) = (parent, stem) {
+			.and_then(|s| s.to_str())
+		{
+			Some("examples") => Some("--example"),
+			Some("bin") => Some("--bin"),
+			_ => None,
+		};
+		if let (Some(flag), Some(stem)) = (flag, path.file_stem().and_then(|s| s.to_str()))
+			&& !stem.chars().any(char::is_control)
+		{
 			let quoted = shell_quote(stem);
 			let sep = if stem.starts_with('-') { "=" } else { " " };
-			if parent == "examples" {
-				return format!("cargo run --example{sep}{quoted}");
-			}
-			if parent == "bin" {
-				return format!("cargo run --bin{sep}{quoted}");
-			}
+			return format!("cargo run {flag}{sep}{quoted}");
 		}
 	}
 	"cargo run".to_owned()
@@ -473,7 +474,11 @@ fn shell_quote(s: &str) -> String {
 	{
 		return s.to_owned();
 	}
-	let escaped = s.replace('\'', "'\\''");
+	let escaped = if cfg!(windows) {
+		s.replace('\'', "''")
+	} else {
+		s.replace('\'', "'\\''")
+	};
 	format!("'{escaped}'")
 }
 
@@ -501,5 +506,7 @@ mod tests {
 			"cargo run --bin=--release"
 		);
 		assert_eq!(rust_main_command(Some(Path::new("bin/-$(id).rs"))), "cargo run --bin='-$(id)'");
+		assert_eq!(rust_main_command(Some(Path::new("examples/bad\nname.rs"))), "cargo run");
+		assert_eq!(rust_main_command(Some(Path::new("examples/bad\rname.rs"))), "cargo run");
 	}
 }
