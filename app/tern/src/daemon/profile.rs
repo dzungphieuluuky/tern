@@ -11,7 +11,7 @@
 //! on every target: the window side runs everywhere.
 
 #[cfg(native)]
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -157,12 +157,9 @@ pub fn forget(path: &Path) {
 }
 
 /// Removes `path` only when it resolves to a regular file directly inside
-/// `profiles_dir`, rejecting `..` segments and symlink escapes.
+/// `profiles_dir`, rejecting symlink escapes and traversal outside it.
 #[cfg(native)]
 fn forget_in(profiles_dir: &Path, path: &Path) {
-	if path.components().any(|c| matches!(c, Component::ParentDir)) {
-		return;
-	}
 	let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
 		return;
 	};
@@ -216,8 +213,10 @@ mod tests {
 			assert!(outside.exists(), "symlink dir must not delete outside file");
 		}
 
-		// Direct regular profile inside `profiles` is removed.
-		forget_in(&profiles, &inside);
+		// Direct regular profile inside `profiles` is removed (including when
+		// the cache root path itself contains `..`).
+		std::fs::create_dir_all(tmp.path().join("a")).expect("subdir");
+		forget_in(&profiles, &tmp.path().join("a/../profiles/app-1-2.json"));
 		assert!(!inside.exists(), "direct profile should be removed");
 	}
 }
