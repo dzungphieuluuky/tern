@@ -916,16 +916,25 @@ fn patch_worktree_map(
 	patches: &[FilePatch<'_>],
 	reverse: bool,
 ) -> Result<BTreeMap<String, FileEntry>> {
-	let index = load_index_or_head(gix_repo, "git read index")?;
-	let mut state = BTreeMap::new();
+	// Validate both sides of every patch in the batch before reading any
+	// worktree files or persisting blobs.
+	let mut removed = std::collections::HashSet::new();
 	for patch in patches {
-		let (source, target, source_mode, target_mode) = patch_sides(patch, reverse);
+		let (source, target, ..) = patch_sides(patch, reverse);
 		if let Some(source) = source {
 			validate_repo_path(source).map_err(ApplyFailure::into_error)?;
+			if target != Some(source) {
+				removed.insert(source);
+			}
 		}
 		if let Some(target) = target {
 			validate_repo_path(target).map_err(ApplyFailure::into_error)?;
 		}
+	}
+	let index = load_index_or_head(gix_repo, "git read index")?;
+	let mut state = BTreeMap::new();
+	for patch in patches {
+		let (source, target, source_mode, target_mode) = patch_sides(patch, reverse);
 		let Some(path) = source.or(target) else {
 			continue;
 		};
@@ -938,7 +947,19 @@ fn patch_worktree_map(
 			.or(source_mode)
 			.or(target_mode)
 			.unwrap_or(Mode::FILE);
-		if let Some((bytes, mode)) = read_worktree_entry(repo, filter, path, mode)? {
+		let empty = std::collections::HashSet::new();
+		let allow_removed_symlink_ancestor = source.is_none();
+		if let Some((bytes, mode)) = read_worktree_entry(
+			repo,
+			filter,
+			path,
+			mode,
+			if allow_removed_symlink_ancestor {
+				&removed
+			} else {
+				&empty
+			},
+		)? {
 			let id = gix_repo
 				.write_blob(bytes)
 				.map_err(|err| Error::backend("git hash patch source", err))?
@@ -984,29 +1005,19 @@ fn read_worktree_entry(
 	filter: &mut WorktreeFilter<'_>,
 	rela_path: &str,
 	index_mode: Mode,
+	removed_symlinks: &std::collections::HashSet<&str>,
 ) -> Result<Option<(Vec<u8>, Mode)>> {
-	let path = &ensure_no_symlink_ancestors(repo.root(), rela_path)?;
-	let metadata = match fs::symlink_metadata(path) {
-		Ok(metadata) => metadata,
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-		Err(err) => return Err(err.into()),
-	};
-	if metadata.file_type().is_symlink() {
-		let target = fs::read_link(path)?;
-		#[cfg(unix)]
-		let bytes = {
-			use std::os::unix::ffi::OsStrExt;
-			target.as_os_str().as_bytes().to_vec()
-		};
-		#[cfg(not(unix))]
-		let bytes = target.to_string_lossy().as_bytes().to_vec();
-		return Ok(Some((bytes, Mode::SYMLINK)));
-	}
-	if !metadata.is_file() {
+	let Some((dir, leaf)) = open_parent_dir(repo.root(), rela_path, false, removed_symlinks)? else {
 		return Ok(None);
+	};
+	match dir.read_entry(&leaf)? {
+		None => Ok(None),
+		Some(WorktreeEntry::Symlink(bytes)) => Ok(Some((bytes, Mode::SYMLINK))),
+		Some(WorktreeEntry::File(bytes, metadata)) => {
+			let mode = worktree_file_mode(&metadata, index_mode);
+			Ok(Some((filter.worktree_to_git(rela_path, bytes)?, mode)))
+		},
 	}
-	let mode = worktree_file_mode(&metadata, index_mode);
-	Ok(Some((filter.worktree_to_git(rela_path, fs::read(path)?)?, mode)))
 }
 
 #[cfg(unix)]
@@ -1153,17 +1164,42 @@ fn write_patch_worktree(
 	reverse: bool,
 	state: &BTreeMap<String, FileEntry>,
 ) -> Result<()> {
+	let ignore_case = gix_repo
+		.filesystem_options()
+		.is_ok_and(|opts| opts.ignore_case);
+	let key = |path: &str| {
+		if ignore_case {
+			path.to_ascii_lowercase()
+		} else {
+			path.to_owned()
+		}
+	};
+	let mut removed = std::collections::HashSet::new();
+	for patch in patches {
+		let (source, target, ..) = patch_sides(patch, reverse);
+		if let Some(source) = source
+			&& target != Some(source)
+		{
+			removed.insert(source);
+		}
+	}
+	let symlink_targets: std::collections::HashSet<String> = state
+		.iter()
+		.filter(|(_, entry)| entry.mode == Mode::SYMLINK)
+		.map(|(path, _)| key(path))
+		.collect();
 	// Pre-validate every path before mutating the worktree so a patch cannot
 	// create a symlink and then traverse through it in a later hunk.
+	let empty = std::collections::HashSet::new();
 	for patch in patches {
 		let (source, target, ..) = patch_sides(patch, reverse);
 		if let Some(source) = source {
 			validate_repo_path(source).map_err(ApplyFailure::into_error)?;
-			ensure_no_symlink_ancestors(repo.root(), source)?;
+			let _ = open_parent_dir(repo.root(), source, false, &empty)?;
 		}
 		if let Some(target) = target {
 			validate_repo_path(target).map_err(ApplyFailure::into_error)?;
-			ensure_no_symlink_ancestors(repo.root(), target)?;
+			let _ = open_parent_dir(repo.root(), target, false, &removed)?;
 			for ancestor in Path::new(target).ancestors().skip(1) {
 				let Some(ancestor_str) = ancestor.to_str() else {
 					continue;
@@ -1171,10 +1207,7 @@ fn write_patch_worktree(
 				if ancestor_str.is_empty() {
 					break;
 				}
-				if state
-					.get(ancestor_str)
-					.is_some_and(|entry| entry.mode == Mode::SYMLINK)
-				{
+				if symlink_targets.contains(&key(ancestor_str)) {
 					return Err(
 						ApplyFailure::Invalid(tr!("patch.unsafe_path", path = target)).into_error(),
 					);
@@ -1200,7 +1233,9 @@ fn write_patch_worktree(
 }
 
 /// Materialize `entry` at repo-relative `path`, regular files through the
-/// smudge filters as a checkout would.
+/// smudge filters as a checkout would. Replacement content is prepared before
+/// touching any existing symlink so a filter failure leaves the destination
+/// intact.
 fn write_worktree_entry(
 	repo: &GitRepo,
 	gix_repo: &gix::Repository,
@@ -1209,99 +1244,410 @@ fn write_worktree_entry(
 	entry: &FileEntry,
 ) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = ensure_parent_dirs_no_symlinks(repo.root(), path)?;
+	let empty = std::collections::HashSet::new();
+	let Some((dir, leaf)) = open_parent_dir(repo.root(), path, true, &empty)? else {
+		return Err(ApplyFailure::Invalid(tr!("patch.unsafe_path", path = path)).into_error());
+	};
 	let bytes = blob_bytes(gix_repo, entry.id)?;
 	if entry.mode == Mode::SYMLINK {
-		let _ = fs::remove_file(&absolute);
-		#[cfg(unix)]
-		{
-			use std::os::unix::{ffi::OsStrExt, fs::symlink};
-			symlink(std::ffi::OsStr::from_bytes(&bytes), &absolute)?;
-		}
-		#[cfg(not(unix))]
-		fs::write(&absolute, bytes)?;
+		dir.write_symlink_atomic(&leaf, &bytes)?;
 		return Ok(());
 	}
-	if fs::symlink_metadata(&absolute).is_ok_and(|meta| meta.file_type().is_symlink()) {
-		fs::remove_file(&absolute)?;
-	}
-	fs::write(&absolute, filter.git_to_worktree(path, bytes)?)?;
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let permissions = fs::Permissions::from_mode(if entry.mode == Mode::FILE_EXECUTABLE {
-			0o755
-		} else {
-			0o644
-		});
-		fs::set_permissions(&absolute, permissions)?;
-	}
+	let content = filter.git_to_worktree(path, bytes)?;
+	let mode = if entry.mode == Mode::FILE_EXECUTABLE {
+		0o755
+	} else {
+		0o644
+	};
+	dir.write_file_atomic(&leaf, &content, mode)?;
 	Ok(())
 }
 
 fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = ensure_no_symlink_ancestors(repo.root(), path)?;
-	match fs::remove_file(&absolute) {
-		Ok(()) => {},
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-		Err(err) => return Err(err.into()),
+	let empty = std::collections::HashSet::new();
+	let Some((dir, leaf)) = open_parent_dir(repo.root(), path, false, &empty)? else {
+		return Ok(());
+	};
+	if !dir.unlink_file(&leaf)? {
+		return Ok(());
 	}
-	let mut directory = absolute.parent();
+	let mut directory = Path::new(repo.root())
+		.join(path)
+		.parent()
+		.map(Path::to_path_buf);
 	while let Some(current) = directory {
 		if current == repo.root() {
 			break;
 		}
-		match fs::remove_dir(current) {
-			Ok(()) => directory = current.parent(),
+		match fs::remove_dir(&current) {
+			Ok(()) => directory = current.parent().map(Path::to_path_buf),
 			Err(_) => break,
 		}
 	}
 	Ok(())
 }
 
-/// Verifies that no existing ancestor directory of `rela_path` inside `root`
-/// is a symlink or resolves outside `root`, returning `root.join(rela_path)`.
-fn ensure_no_symlink_ancestors(root: &Path, rela_path: &str) -> Result<PathBuf> {
-	let canon_root = root.canonicalize()?;
-	let mut current = root.to_path_buf();
-	let mut components = Path::new(rela_path).components().peekable();
-	while let Some(component) = components.next() {
-		let Component::Normal(part) = component else {
-			return Err(
-				ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
-			);
-		};
-		current.push(part);
-		if components.peek().is_none() {
-			break;
-		}
-		match fs::symlink_metadata(&current) {
-			Ok(meta) if meta.file_type().is_symlink() => {
-				return Err(
-					ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
-				);
-			},
-			Ok(_) => {
-				let resolved = current.canonicalize()?;
-				if !resolved.starts_with(&canon_root) {
-					return Err(
-						ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
-					);
-				}
-			},
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-			Err(err) => return Err(err.into()),
-		}
-	}
-	Ok(root.join(rela_path))
+enum WorktreeEntry {
+	Symlink(Vec<u8>),
+	File(Vec<u8>, fs::Metadata),
 }
 
-/// Creates missing parent directories for `rela_path` under `root` one
-/// component at a time while rejecting any symlink ancestor.
-fn ensure_parent_dirs_no_symlinks(root: &Path, rela_path: &str) -> Result<PathBuf> {
-	let canon_root = root.canonicalize()?;
-	let mut current = root.to_path_buf();
+fn patch_temp_name() -> String {
+	use std::sync::atomic::{AtomicU64, Ordering};
+	static SEQ: AtomicU64 = AtomicU64::new(0);
+	let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+	let nanos = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_nanos();
+	format!(".tern-apply-{}-{nanos}-{seq}", std::process::id())
+}
+
+#[cfg(unix)]
+struct WorktreeDir(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+impl WorktreeDir {
+	fn cstr(name: &str) -> std::io::Result<std::ffi::CString> {
+		std::ffi::CString::new(name)
+			.map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+	}
+
+	fn from_raw(fd: libc::c_int) -> std::io::Result<Self> {
+		use std::os::fd::FromRawFd as _;
+		if fd < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		// SAFETY: `fd` is a newly opened, valid file descriptor.
+		Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+	}
+
+	fn root(path: &Path) -> std::io::Result<Self> {
+		use std::os::unix::ffi::OsStrExt as _;
+		let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+			.map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+		// SAFETY: valid C string and flags.
+		Self::from_raw(unsafe {
+			libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+		})
+	}
+
+	fn step_dir(&self, name: &str, create: bool) -> std::io::Result<Option<Self>> {
+		use std::os::fd::AsRawFd as _;
+		let cname = Self::cstr(name)?;
+		if create {
+			// SAFETY: valid directory fd, C string, and mode.
+			let rc = unsafe { libc::mkdirat(self.0.as_raw_fd(), cname.as_ptr(), 0o755) };
+			if rc < 0 {
+				let err = std::io::Error::last_os_error();
+				if err.kind() != std::io::ErrorKind::AlreadyExists {
+					return Err(err);
+				}
+			}
+		}
+		// SAFETY: valid directory fd, C string, and flags.
+		let fd = unsafe {
+			libc::openat(
+				self.0.as_raw_fd(),
+				cname.as_ptr(),
+				libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+			)
+		};
+		if fd < 0 {
+			let err = std::io::Error::last_os_error();
+			if !create && err.kind() == std::io::ErrorKind::NotFound {
+				return Ok(None);
+			}
+			return Err(err);
+		}
+		Ok(Some(Self::from_raw(fd)?))
+	}
+
+	fn is_symlink(&self, name: &str) -> bool {
+		use std::os::fd::AsRawFd as _;
+		let Ok(cname) = Self::cstr(name) else {
+			return false;
+		};
+		// SAFETY: `st` is initialized by `fstatat` before reading.
+		let mut st: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: valid directory fd, C string, out pointer, and flag.
+		let rc = unsafe {
+			libc::fstatat(self.0.as_raw_fd(), cname.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW)
+		};
+		rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+	}
+
+	fn read_entry(&self, name: &str) -> std::io::Result<Option<WorktreeEntry>> {
+		use std::{
+			io::Read as _,
+			os::fd::{AsRawFd as _, FromRawFd as _},
+		};
+		let cname = Self::cstr(name)?;
+		// SAFETY: `st` is initialized by `fstatat` before reading.
+		let mut st: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: valid directory fd, C string, out pointer, and flag.
+		let rc = unsafe {
+			libc::fstatat(self.0.as_raw_fd(), cname.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW)
+		};
+		if rc < 0 {
+			let err = std::io::Error::last_os_error();
+			if err.kind() == std::io::ErrorKind::NotFound {
+				return Ok(None);
+			}
+			return Err(err);
+		}
+		if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+			let mut buf = vec![0u8; 4096];
+			loop {
+				// SAFETY: valid directory fd, C string, and writable buffer.
+				let n = unsafe {
+					libc::readlinkat(
+						self.0.as_raw_fd(),
+						cname.as_ptr(),
+						buf.as_mut_ptr().cast(),
+						buf.len(),
+					)
+				};
+				if n < 0 {
+					return Err(std::io::Error::last_os_error());
+				}
+				let n = n as usize;
+				if n < buf.len() {
+					buf.truncate(n);
+					return Ok(Some(WorktreeEntry::Symlink(buf)));
+				}
+				buf.resize(buf.len() * 2, 0);
+			}
+		}
+		if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+			return Ok(None);
+		}
+		// SAFETY: valid directory fd, C string, and flags. `O_NONBLOCK` avoids
+		// blocking on FIFOs.
+		let fd = unsafe {
+			libc::openat(
+				self.0.as_raw_fd(),
+				cname.as_ptr(),
+				libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+			)
+		};
+		if fd < 0 {
+			let err = std::io::Error::last_os_error();
+			if err.kind() == std::io::ErrorKind::NotFound {
+				return Ok(None);
+			}
+			return Err(err);
+		}
+		// SAFETY: `fd` is a newly opened, valid file descriptor.
+		let mut file = unsafe { fs::File::from_raw_fd(fd) };
+		let metadata = file.metadata()?;
+		if !metadata.is_file() {
+			return Ok(None);
+		}
+		let mut bytes = Vec::new();
+		file.read_to_end(&mut bytes)?;
+		Ok(Some(WorktreeEntry::File(bytes, metadata)))
+	}
+
+	fn write_file_atomic(&self, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+		use std::{
+			io::Write as _,
+			os::{
+				fd::{AsRawFd as _, FromRawFd as _},
+				unix::fs::PermissionsExt as _,
+			},
+		};
+		let target = Self::cstr(name)?;
+		let mut created = None;
+		for _ in 0..16 {
+			let tmp_c = Self::cstr(&patch_temp_name())?;
+			// SAFETY: valid directory fd, C string, flags, and mode.
+			let fd = unsafe {
+				libc::openat(
+					self.0.as_raw_fd(),
+					tmp_c.as_ptr(),
+					libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+					0o600 as libc::c_uint,
+				)
+			};
+			if fd >= 0 {
+				// SAFETY: `fd` is a newly opened, valid file descriptor.
+				created = Some((tmp_c, unsafe { fs::File::from_raw_fd(fd) }));
+				break;
+			}
+			let err = std::io::Error::last_os_error();
+			if err.kind() != std::io::ErrorKind::AlreadyExists {
+				return Err(err);
+			}
+		}
+		let (tmp_c, mut file) =
+			created.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
+		let write_res = file
+			.write_all(bytes)
+			.and_then(|()| file.set_permissions(fs::Permissions::from_mode(mode)));
+		drop(file);
+		if let Err(err) = write_res {
+			// SAFETY: valid directory fd and temp file name.
+			unsafe {
+				libc::unlinkat(self.0.as_raw_fd(), tmp_c.as_ptr(), 0);
+			}
+			return Err(err);
+		}
+		// SAFETY: valid directory fd and C strings. `renameat` atomically
+		// replaces a symlink without following it.
+		let rc = unsafe {
+			libc::renameat(self.0.as_raw_fd(), tmp_c.as_ptr(), self.0.as_raw_fd(), target.as_ptr())
+		};
+		if rc < 0 {
+			let err = std::io::Error::last_os_error();
+			// SAFETY: valid directory fd and temp file name.
+			unsafe {
+				libc::unlinkat(self.0.as_raw_fd(), tmp_c.as_ptr(), 0);
+			}
+			return Err(err);
+		}
+		Ok(())
+	}
+
+	fn write_symlink_atomic(&self, name: &str, target_bytes: &[u8]) -> std::io::Result<()> {
+		use std::os::fd::AsRawFd as _;
+		let target = Self::cstr(name)?;
+		let link_target = std::ffi::CString::new(target_bytes).map_err(|_| {
+			std::io::Error::new(std::io::ErrorKind::InvalidInput, "symlink target contains NUL")
+		})?;
+		for _ in 0..16 {
+			let tmp_c = Self::cstr(&patch_temp_name())?;
+			// SAFETY: valid directory fd and C strings.
+			let rc =
+				unsafe { libc::symlinkat(link_target.as_ptr(), self.0.as_raw_fd(), tmp_c.as_ptr()) };
+			if rc < 0 {
+				let err = std::io::Error::last_os_error();
+				if err.kind() == std::io::ErrorKind::AlreadyExists {
+					continue;
+				}
+				return Err(err);
+			}
+			// SAFETY: valid directory fd and C strings.
+			let rename_rc = unsafe {
+				libc::renameat(self.0.as_raw_fd(), tmp_c.as_ptr(), self.0.as_raw_fd(), target.as_ptr())
+			};
+			if rename_rc < 0 {
+				let err = std::io::Error::last_os_error();
+				// SAFETY: valid directory fd and temp link name.
+				unsafe {
+					libc::unlinkat(self.0.as_raw_fd(), tmp_c.as_ptr(), 0);
+				}
+				return Err(err);
+			}
+			return Ok(());
+		}
+		Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+	}
+
+	fn unlink_file(&self, name: &str) -> std::io::Result<bool> {
+		use std::os::fd::AsRawFd as _;
+		let cname = Self::cstr(name)?;
+		// SAFETY: valid directory fd and C string.
+		let rc = unsafe { libc::unlinkat(self.0.as_raw_fd(), cname.as_ptr(), 0) };
+		if rc < 0 {
+			let err = std::io::Error::last_os_error();
+			if err.kind() == std::io::ErrorKind::NotFound {
+				return Ok(false);
+			}
+			return Err(err);
+		}
+		Ok(true)
+	}
+}
+
+#[cfg(not(unix))]
+struct WorktreeDir(PathBuf);
+
+#[cfg(not(unix))]
+impl WorktreeDir {
+	fn root(path: &Path) -> std::io::Result<Self> {
+		Ok(Self(path.to_owned()))
+	}
+
+	fn step_dir(&self, name: &str, create: bool) -> std::io::Result<Option<Self>> {
+		let next = self.0.join(name);
+		match fs::symlink_metadata(&next) {
+			Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+				Err(std::io::Error::from(std::io::ErrorKind::NotADirectory))
+			},
+			Ok(_) => Ok(Some(Self(next))),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound && create => {
+				fs::create_dir(&next)?;
+				Ok(Some(Self(next)))
+			},
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+			Err(err) => Err(err),
+		}
+	}
+
+	fn is_symlink(&self, name: &str) -> bool {
+		fs::symlink_metadata(self.0.join(name)).is_ok_and(|m| m.file_type().is_symlink())
+	}
+
+	fn read_entry(&self, name: &str) -> std::io::Result<Option<WorktreeEntry>> {
+		let path = self.0.join(name);
+		let meta = match fs::symlink_metadata(&path) {
+			Ok(meta) => meta,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			Err(err) => return Err(err),
+		};
+		if meta.file_type().is_symlink() {
+			let target = fs::read_link(&path)?;
+			return Ok(Some(WorktreeEntry::Symlink(target.to_string_lossy().as_bytes().to_vec())));
+		}
+		if !meta.is_file() {
+			return Ok(None);
+		}
+		Ok(Some(WorktreeEntry::File(fs::read(&path)?, meta)))
+	}
+
+	fn write_file_atomic(&self, name: &str, bytes: &[u8], _mode: u32) -> std::io::Result<()> {
+		use std::io::Write as _;
+		let target = self.0.join(name);
+		let tmp = self.0.join(patch_temp_name());
+		let mut file = fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(&tmp)?;
+		let res = file.write_all(bytes);
+		drop(file);
+		if let Err(err) = res {
+			let _ = fs::remove_file(&tmp);
+			return Err(err);
+		}
+		fs::rename(&tmp, target)
+	}
+
+	fn write_symlink_atomic(&self, name: &str, target_bytes: &[u8]) -> std::io::Result<()> {
+		self.write_file_atomic(name, target_bytes, 0o644)
+	}
+
+	fn unlink_file(&self, name: &str) -> std::io::Result<bool> {
+		match fs::remove_file(self.0.join(name)) {
+			Ok(()) => Ok(true),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+			Err(err) => Err(err),
+		}
+	}
+}
+
+/// Walks `rela_path` from an opened `root` directory handle without following
+/// symlinks, returning `(parent_handle, leaf_name)` or `None` when a missing
+/// ancestor (or a symlink ancestor being removed by this same patch) is hit.
+fn open_parent_dir(
+	root: &Path,
+	rela_path: &str,
+	create: bool,
+	removed_symlinks: &std::collections::HashSet<&str>,
+) -> Result<Option<(WorktreeDir, String)>> {
+	let mut dir = WorktreeDir::root(root)?;
+	let mut prefix = String::new();
 	let mut components = Path::new(rela_path).components().peekable();
 	while let Some(component) = components.next() {
 		let Component::Normal(part) = component else {
@@ -1309,32 +1655,47 @@ fn ensure_parent_dirs_no_symlinks(root: &Path, rela_path: &str) -> Result<PathBu
 				ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
 			);
 		};
-		current.push(part);
+		let part_str = part.to_str().ok_or_else(|| {
+			ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error()
+		})?;
 		if components.peek().is_none() {
-			break;
+			return Ok(Some((dir, part_str.to_owned())));
 		}
-		match fs::symlink_metadata(&current) {
-			Ok(meta) if meta.file_type().is_symlink() => {
+		if !prefix.is_empty() {
+			prefix.push('/');
+		}
+		prefix.push_str(part_str);
+		if !create && removed_symlinks.contains(prefix.as_str()) && dir.is_symlink(part_str) {
+			return Ok(None);
+		}
+		match dir.step_dir(part_str, create) {
+			Ok(Some(next)) => dir = next,
+			Ok(None) => return Ok(None),
+			Err(err) if is_symlink_or_not_dir(&err) => {
 				return Err(
 					ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
 				);
 			},
-			Ok(_) => {},
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&current)?,
 			Err(err) => return Err(err.into()),
 		}
-		let resolved = current.canonicalize()?;
-		if !resolved.starts_with(&canon_root) || !resolved.is_dir() {
-			return Err(
-				ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error(),
-			);
-		}
 	}
-	Ok(root.join(rela_path))
+	Err(ApplyFailure::Invalid(tr!("patch.unsafe_path", path = rela_path)).into_error())
+}
+
+fn is_symlink_or_not_dir(err: &std::io::Error) -> bool {
+	#[cfg(unix)]
+	{
+		matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+	}
+	#[cfg(not(unix))]
+	{
+		err.kind() == std::io::ErrorKind::NotADirectory
+	}
 }
 
 fn is_dot_git_component(name: &str) -> bool {
-	let trimmed = name.trim_end_matches(['.', ' ']);
+	let base = name.split(':').next().unwrap_or(name);
+	let trimmed = base.trim_end_matches(['.', ' ']);
 	trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
 }
 
@@ -1963,7 +2324,6 @@ mod tests {
 			.data
 			.clone();
 		assert_eq!(staged_blob, b"utf8 replacement\n");
-		assert_eq!(staged_blob, b"utf8 replacement\n");
 	}
 
 	#[cfg(unix)]
@@ -1988,6 +2348,7 @@ mod tests {
 				.is_err()
 		);
 		assert!(!outside.path().join("pwned.txt").exists());
+		assert!(!dir.path().join("esc").exists(), "rejected patch must leave worktree unchanged");
 
 		// 2. Direct .git/hooks/pre-commit write is rejected
 		let patch_hook = "diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\nnew file mode \
@@ -2021,5 +2382,22 @@ mod tests {
 				.is_symlink()
 		);
 		assert_eq!(fs::read_to_string(dir.path().join("link.txt")).unwrap(), "overwritten\n");
+	}
+
+	#[test]
+	fn validate_repo_path_blocks_windows_dotgit_aliases_and_ads() {
+		for bad in [
+			".git/config",
+			".GIT/hooks/pre-commit",
+			".git./config",
+			".git /config",
+			".git::$DATA",
+			".git:stream",
+			"GIT~1/config",
+			"git~1:stream",
+		] {
+			assert!(validate_repo_path(bad).is_err(), "{bad} must be rejected");
+		}
+		assert!(validate_repo_path("src/.github/workflows/ci.yml").is_ok());
 	}
 }
