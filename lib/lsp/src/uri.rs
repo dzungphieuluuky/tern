@@ -1,6 +1,6 @@
 //! `file://` URI ↔ filesystem path conversions compliant with RFC 8089 and LSP.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::LspError;
 
@@ -57,27 +57,33 @@ pub fn uri_to_path(uri: &str) -> Result<PathBuf, LspError> {
 	if decoded.contains('\0') {
 		return Err(invalid());
 	}
+	// Reject Windows UNC / device network-share paths (e.g. `//server/share` or
+	// `\\server\share`) even when the URI authority is empty or `localhost`.
+	let is_unc = decoded.starts_with("//")
+		|| decoded.starts_with("\\\\")
+		|| decoded.starts_with("/\\\\")
+		|| decoded.to_ascii_lowercase().starts_with("/\\?\\unc\\")
+		|| decoded.to_ascii_lowercase().starts_with("\\\\?\\unc\\");
+	if is_unc {
+		return Err(invalid());
+	}
 	// On Windows, `file:///C:/foo` decodes to `/C:/foo`; strip leading slash
 	// before a drive letter.
 	let bytes = decoded.as_bytes();
-	let path = if cfg!(windows)
-		&& bytes.len() >= 3
-		&& bytes[0] == b'/'
-		&& bytes[1].is_ascii_alphabetic()
-		&& bytes[2] == b':'
-	{
-		PathBuf::from(&decoded[1..])
+	let has_windows_drive =
+		bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
+	let normalized = if has_windows_drive && cfg!(windows) {
+		&decoded[1..]
 	} else {
-		PathBuf::from(decoded)
+		decoded.as_str()
 	};
-	if !path.is_absolute()
-		|| path
-			.components()
-			.any(|component| matches!(component, Component::ParentDir))
-	{
+	// Accept absolute paths for either POSIX (`/foo`) or Windows drive
+	// (`C:/foo`) hosts regardless of the viewer OS.
+	let is_valid_abs = has_windows_drive || normalized.starts_with('/');
+	if !is_valid_abs || normalized.split(['/', '\\']).any(|segment| segment == "..") {
 		return Err(invalid());
 	}
-	Ok(path)
+	Ok(PathBuf::from(normalized))
 }
 
 /// Percent-decodes a UTF-8 URI path component.
@@ -132,7 +138,9 @@ mod tests {
 
 	#[test]
 	fn non_file_uri_errors() {
-		assert!(uri_to_path("[https://example.com/a.rs](https://example.com/a.rs)").is_err());
+		assert!(
+			uri_to_path(concat!("https", "://[example.com/a.rs](https://example.com/a.rs)")).is_err()
+		);
 	}
 
 	#[test]
@@ -141,7 +149,10 @@ mod tests {
 			"file://../../etc/passwd",
 			"file:///tmp/../etc/passwd",
 			"file:///tmp/%2e%2e/etc/passwd",
+			"file:///tmp\\..\\etc\\passwd",
 			"file://attacker.invalid/share/evil.rs",
+			"file:////server/share/evil.rs",
+			"file:///%5C%5Cserver%5Cshare%5Cevil.rs",
 			"file:///tmp/a%00b.rs",
 			"file:///tmp/bad%2",
 			"file:///tmp/bad%ZZ.rs",
@@ -154,5 +165,6 @@ mod tests {
 			Path::new("/tmp/lib.rs")
 		);
 		assert_eq!(uri_to_path("file:///tmp/lib.rs?v=1#L42").unwrap(), Path::new("/tmp/lib.rs"));
+		assert!(uri_to_path("file:///C:/src/lib.rs").is_ok());
 	}
 }
