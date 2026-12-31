@@ -445,39 +445,37 @@ pub fn save<'a>(
 	if how == How::InPlace {
 		return in_place(&target, pieces);
 	}
-	let (temp, file) = temp_file(dir, how)?;
-	if how == How::Replaced && !carry_over(&target, &file) {
-		// The old file's owner, mode or attributes would not survive a
-		// replacement.
-		tracing::warn!(path = %target.display(), "cannot preserve file metadata; saving in place");
-		drop(file);
-		if let Err(error) = fs::remove_file(&temp) {
-			tracing::warn!(path = %temp.display(), error = %error, "cannot remove temporary save file");
-		}
-		return in_place(&target, pieces);
-	}
-	let written = (|| {
-		let (_, hash) = write_blocks(&file, pieces)?;
+	let (temp, mut file) = temp_file(dir, how)?;
+	let outcome = (|| -> io::Result<Written> {
+		let (len, hash) = write_blocks(&file, pieces)?;
 		file.sync_all()?;
+		if how == How::Replaced && !carry_over(&target, &file) {
+			// The old file's owner, mode or attributes would not survive a
+			// replacement.
+			tracing::warn!(path = %target.display(), "cannot preserve file metadata; saving in place");
+			let written = in_place_from_temp(&target, &mut file, len, hash)?;
+			drop(file);
+			if let Err(error) = fs::remove_file(&temp) {
+				tracing::warn!(
+					path = %temp.display(),
+					error = %error,
+					"cannot remove temporary save file"
+				);
+			}
+			return Ok(written);
+		}
 		drop(file);
 		replace(&temp, &target, how)?;
-		Ok(hash)
+		sync_dir(dir);
+		Ok(Written { disk: stat(&target)?.disk(hash), how })
 	})();
-	match written {
-		Ok(hash) => {
-			sync_dir(dir);
-			Ok(Written { disk: stat(&target)?.disk(hash), how })
-		},
-		Err(e) => {
-			if let Err(error) = fs::remove_file(&temp)
-				&& error.kind() != io::ErrorKind::NotFound
-			{
-				tracing::warn!(path = %temp.display(), error = %error,
-					"cannot remove failed save file");
-			}
-			Err(e)
-		},
+	if outcome.is_err()
+		&& let Err(error) = fs::remove_file(&temp)
+		&& error.kind() != io::ErrorKind::NotFound
+	{
+		tracing::warn!(path = %temp.display(), error = %error, "cannot remove failed save file");
 	}
+	outcome
 }
 
 /// Writes `pieces` to `file` from its current position: the bytes written
@@ -506,6 +504,17 @@ fn in_place<'a>(
 	Ok(Written { disk: stat(target)?.disk(hash), how: How::InPlace })
 }
 
+/// Rewrites `target` in place from the already-written temporary `file`.
+fn in_place_from_temp(target: &Path, file: &mut File, len: u64, hash: u64) -> io::Result<Written> {
+	use std::io::Seek as _;
+	file.seek(io::SeekFrom::Start(0))?;
+	let mut dest = OpenOptions::new().write(true).open(target)?;
+	io::copy(file, &mut dest)?;
+	dest.set_len(len)?;
+	dest.sync_all()?;
+	Ok(Written { disk: stat(target)?.disk(hash), how: How::InPlace })
+}
+
 /// A new temporary file in `dir`: for a replacement only this user may read
 /// it until the old file's metadata is set; a new file gets the usual mode
 /// (the umask applies).
@@ -516,7 +525,7 @@ fn temp_file(dir: &Path, how: How) -> io::Result<(PathBuf, File)> {
 		let n = NEXT.fetch_add(1, Ordering::Relaxed);
 		let path = dir.join(format!(".tern-save-{}-{n}.tmp", std::process::id()));
 		let mut options = OpenOptions::new();
-		options.write(true).create_new(true);
+		options.read(true).write(true).create_new(true);
 		#[cfg(unix)]
 		options.mode(if how == How::Created { 0o666 } else { 0o600 });
 		#[cfg(not(unix))]
@@ -534,14 +543,20 @@ fn temp_file(dir: &Path, how: How) -> io::Result<(PathBuf, File)> {
 #[cfg(unix)]
 fn carry_over(target: &Path, file: &File) -> bool {
 	use std::os::fd::AsRawFd as _;
-	let (Ok(meta), Ok(source)) = (fs::metadata(target), File::open(target)) else {
+	let Ok(source) = open_read(target) else {
 		return false;
 	};
+	let Ok(meta) = source.metadata() else {
+		return false;
+	};
+	if !meta.is_file() {
+		return false;
+	}
 	let fd = file.as_raw_fd();
 	// SAFETY: `fd` is an open descriptor for the duration of the calls.
 	let owned = unsafe {
 		libc::fchown(fd, meta.uid(), meta.gid()) == 0
-			&& libc::fchmod(fd, (meta.mode() & 0o7777) as libc::mode_t) == 0
+			&& libc::fchmod(fd, (meta.mode() & 0o1777) as libc::mode_t) == 0
 	};
 	owned && attributes(&source, file)
 }
@@ -810,5 +825,17 @@ mod tests {
 		let root = stencil_os::user::is_root();
 		assert_eq!(written.unwrap().how, if root { How::Replaced } else { How::InPlace });
 		assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn carry_over_rejects_fifo_without_blocking() {
+		use std::ffi::CString;
+		let dir = tempfile::tempdir().unwrap();
+		let fifo = dir.path().join("pipe");
+		let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+		assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+		let (_, temp) = temp_file(dir.path(), How::Replaced).unwrap();
+		assert!(!carry_over(&fifo, &temp));
 	}
 }
