@@ -144,20 +144,23 @@ pub fn remove(id: &str, dirs: &Dirs) -> io::Result<()> {
 /// What `installed.json` records for `id`, when it can be read and the bin it
 /// names is there.
 pub fn installed(id: &str, dirs: &Dirs) -> Option<Installed> {
+	installed_with_bin(id, dirs).map(|(installed, _)| installed)
+}
+
+/// What `installed.json` records for `id` alongside its validated, canonical
+/// bin path inside `dirs.agents/<id>`.
+pub(crate) fn installed_with_bin(id: &str, dirs: &Dirs) -> Option<(Installed, PathBuf)> {
 	let dir = agent_dir(dirs, id).ok()?;
 	let path = dir.join("installed.json");
 	let bytes = fs::read(&path).ok()?;
-	serde_json::from_slice::<Installed>(&bytes)
+	let installed = serde_json::from_slice::<Installed>(&bytes)
 		.inspect_err(
 			|e| tracing::warn!(path = %path.display(), error = %e, "malformed installed.json"),
 		)
-		.ok()
-		.filter(|installed| {
-			installed
-				.bin
-				.as_ref()
-				.is_some_and(|bin| resolve_bin(&dir, bin).is_some())
-		})
+		.ok()?;
+	let bin = installed.bin.as_deref()?;
+	let resolved = resolve_bin(&dirs.agents, &dir, bin)?;
+	Some((installed, resolved))
 }
 
 /// `dirs.agents/<id>` when `id` is a single normal directory name.
@@ -171,13 +174,17 @@ pub(crate) fn agent_dir(dirs: &Dirs, id: &str) -> io::Result<PathBuf> {
 	Ok(dirs.agents.join(id))
 }
 
-/// Resolves a relative `bin` path inside `root`, rejecting traversal and
-/// symlinks that escape `root`.
-pub(crate) fn resolve_bin(root: &Path, bin: &str) -> Option<PathBuf> {
+/// Resolves a relative `bin` path inside `root` (itself contained in `owner`),
+/// rejecting traversal and symlinks that escape either directory.
+pub(crate) fn resolve_bin(owner: &Path, root: &Path, bin: &str) -> Option<PathBuf> {
 	if !is_safe_relative_bin(bin) {
 		return None;
 	}
+	let canon_owner = owner.canonicalize().ok()?;
 	let canon_root = root.canonicalize().ok()?;
+	if !canon_root.starts_with(&canon_owner) {
+		return None;
+	}
 	let canon_bin = root.join(bin).canonicalize().ok()?;
 	(canon_bin.starts_with(&canon_root) && canon_bin.is_file()).then_some(canon_bin)
 }
@@ -272,7 +279,7 @@ fn npm(
 	}
 	let package_dir = dir.join("node_modules").join(package);
 	let bin = bin_of(&package_dir, package)
-		.filter(|bin| resolve_bin(&package_dir, bin).is_some())
+		.filter(|bin| resolve_bin(dir, &package_dir, bin).is_some())
 		.ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::InvalidData,
@@ -300,7 +307,10 @@ fn bin_of(package_dir: &Path, package: &str) -> Option<String> {
 			.as_str()?,
 		_ => return None,
 	};
-	let trimmed = bin.strip_prefix("./").unwrap_or(bin);
+	let mut trimmed = bin;
+	while let Some(rest) = trimmed.strip_prefix("./") {
+		trimmed = rest;
+	}
 	is_safe_relative_bin(trimmed).then(|| trimmed.to_owned())
 }
 
@@ -514,7 +524,6 @@ echo "$spec" > "$package/dist/index.js"
 			.collect();
 		left.sort();
 		assert_eq!(left, [".lock", "installed.json", "node_modules"]);
-		assert_eq!(left, [".lock", "installed.json", "node_modules"]);
 	}
 
 	#[test]
@@ -529,6 +538,10 @@ echo "$spec" > "$package/dist/index.js"
 		for bad in ["", ".", "..", "../important_sibling", "a/b", "a\\b", "/tmp/x", "bad\0id"] {
 			assert_eq!(remove(bad, &dirs).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad:?}");
 			assert_eq!(installed(bad, &dirs), None, "{bad:?}");
+			let mut agent = Npm::agent("1.0.0");
+			agent.id = bad.to_owned();
+			assert!(ensure(&agent, &dirs, OsStr::new(""), &mut |_| {}).is_err(), "{bad:?}");
+			assert!(crate::launch::spec(&agent, &dirs, OsStr::new("")).is_err(), "{bad:?}");
 		}
 		assert!(victim.join("keep.txt").is_file());
 	}
@@ -578,5 +591,22 @@ echo "$spec" > "$package/dist/index.js"
 		};
 		fs::write(agent_dir.join("installed.json"), serde_json::to_vec(&symlinked).unwrap()).unwrap();
 		assert_eq!(installed("fake", &dirs), None);
+
+		// Repeated `./` prefixes remain valid.
+		let nested = package(r#""././dist/index.js""#);
+		assert_eq!(bin_of(nested.path(), name).as_deref(), Some("dist/index.js"));
+
+		// Redirected agent root symlink escaping `dirs.agents` is rejected.
+		let outside_agent = root.path().join("outside_agent");
+		fs::create_dir_all(&outside_agent).unwrap();
+		fs::write(outside_agent.join("index.js"), "console.log('pwn')").unwrap();
+		let rec = Installed {
+			version: "1.0.0".into(),
+			runner:  Some("node".into()),
+			bin:     Some("index.js".into()),
+		};
+		fs::write(outside_agent.join("installed.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+		std::os::unix::fs::symlink(&outside_agent, dirs.agents.join("linked")).unwrap();
+		assert_eq!(installed("linked", &dirs), None);
 	}
 }
