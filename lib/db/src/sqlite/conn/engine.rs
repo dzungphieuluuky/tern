@@ -1420,13 +1420,25 @@ impl Conn {
 			if f.generated.is_some() {
 				continue;
 			}
-			let quote_text = |v: String| if f.is_text() { format!("'{v}'") } else { v };
+			let format_pk = |v: &str| {
+				if f.is_text() {
+					ident::string(v)
+				} else if let Ok(i) = v.parse::<i64>() {
+					i.to_string()
+				} else if let Ok(n) = v.parse::<f64>()
+					&& n.is_finite()
+				{
+					crate::sqlite::value::real_text(n)
+				} else {
+					ident::string(v)
+				}
+			};
 			if single_pk == Some(f.name.as_str()) {
 				fields.push(ident::quote(&f.name));
 				match pk_value {
-					Some(v) => values.push(quote_text(v.to_owned())),
+					Some(v) => values.push(format_pk(v)),
 					None if f.is_not_null() => {
-						values.push(quote_text((self.max(table, &f.name)? + 1).to_string()));
+						values.push(format_pk(&(self.max(table, &f.name)? + 1).to_string()));
 					},
 					None => values.push(String::from("NULL")),
 				}
@@ -2615,5 +2627,51 @@ mod tests {
 		stopped.store(true, Ordering::Release);
 		stopper.join().unwrap();
 		assert!(matches!(result, Err(crate::sqlite::Error::Interrupted)));
+	}
+
+	#[test]
+	fn empty_insert_sql_escapes_pk_values_and_bracket_quotes_valid_tables() {
+		let mut conn = memory(
+			"CREATE TABLE items(id TEXT PRIMARY KEY, v TEXT);CREATE TABLE nums(id INTEGER PRIMARY \
+			 KEY, v TEXT);",
+		);
+		let payload = "x', NULL); CREATE TABLE injected(a INT); --";
+		let sql = conn
+			.empty_insert_sql(&ObjectId::main("items"), Some(payload))
+			.unwrap();
+		conn.execute(&sql, Source::App).unwrap();
+		assert!(
+			conn
+				.execute("INSERT INTO injected(a) VALUES (1);", Source::App)
+				.is_err()
+		);
+		let rows = conn.fetch("SELECT id FROM items", 0, 10, None).unwrap();
+		assert_eq!(rows.rows[0][0], Value::Text(payload.to_owned()));
+
+		let num_sql = conn
+			.empty_insert_sql(
+				&ObjectId::main("nums"),
+				Some("1, NULL); CREATE TABLE injected2(a INT); --"),
+			)
+			.unwrap();
+		assert!(
+			!num_sql.contains("CREATE TABLE injected2")
+				|| num_sql.contains("'1, NULL); CREATE TABLE injected2(a INT); --'")
+		);
+		assert!(conn.execute(&num_sql, Source::App).is_err());
+		assert!(
+			conn
+				.execute("INSERT INTO injected2(a) VALUES (1);", Source::App)
+				.is_err()
+		);
+
+		use crate::sqlite::ident;
+		let prev = ident::quotes();
+		ident::set_quotes(ident::Quotes::Brackets);
+		let quoted = ident::quote("a]b");
+		ident::set_quotes(prev);
+		conn
+			.execute(&format!("CREATE TABLE {quoted}(x INT);"), Source::App)
+			.unwrap();
 	}
 }
