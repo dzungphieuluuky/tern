@@ -375,7 +375,11 @@ impl WebViews {
 		match action {
 			PageAction::Edit(command) => host.webview_edit(id, command),
 			PageAction::Go(nav) => host.webview_go(id, nav),
-			PageAction::Load(url) => host.webview_navigate(id, &url),
+			PageAction::Load(url) => {
+				if crate::page_menu::is_navigable_url(&url) {
+					host.webview_navigate(id, &url);
+				}
+			},
 			PageAction::Copy(url) => host.set_clipboard_text(&url),
 			PageAction::NewWindow(url) => {
 				if let Some(node) = self.views.node(id) {
