@@ -78,18 +78,8 @@ pub enum PageAction {
 	Inspect,
 }
 
-/// Whether `url` has an `http://` or `https://` scheme (ASCII
-/// case-insensitive) with a non-empty authority, safe for
-/// [`PageAction::Load`].
-pub(crate) fn is_navigable_url(url: &str) -> bool {
-	let Some((scheme, rest)) = url.trim_ascii().split_once("://") else {
-		return false;
-	};
-	if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-		return false;
-	}
-	let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-	!authority.is_empty()
+pub(crate) fn navigable_url(url: &str) -> Option<String> {
+	stencil_platform::navigable_url(url)
 }
 
 impl PageMenu {
@@ -102,7 +92,7 @@ impl PageMenu {
 			menu = menu
 				.item(
 					Action::new(OPEN_LINK, stencil_i18n::tr!("menu.open_link"))
-						.enabled(is_navigable_url(link)),
+						.enabled(navigable_url(link).is_some()),
 				)
 				.item(Action::new(OPEN_LINK_WINDOW, stencil_i18n::tr!("menu.open_link_window")))
 				.item(Action::new(COPY_LINK, stencil_i18n::tr!("menu.copy_link")))
@@ -154,7 +144,7 @@ impl PageMenu {
 		let link = || what.link.clone();
 		let image = || what.image.clone();
 		match id {
-			OPEN_LINK => link().filter(|u| is_navigable_url(u)).map(PageAction::Load),
+			OPEN_LINK => link().and_then(|u| navigable_url(&u)).map(PageAction::Load),
 			OPEN_LINK_WINDOW => link().map(PageAction::NewWindow),
 			COPY_LINK => link().map(PageAction::Copy),
 			OPEN_IMAGE_WINDOW => image().map(PageAction::NewWindow),
@@ -232,8 +222,14 @@ mod tests {
 	}
 
 	#[test]
-	fn open_link_rejects_non_http_schemes_and_empty_authorities() {
+	fn open_link_rejects_non_http_schemes_and_hostless_authorities() {
 		let id = Command::Id(String::from(OPEN_LINK));
+		let open_enabled = |menu: &PageMenu| {
+			menu.menu().items.into_iter().find_map(|item| match item {
+				MenuItem::Action(action) if action.id == OPEN_LINK => Some(action.enabled),
+				_ => None,
+			})
+		};
 		for bad in [
 			"file:///etc/passwd",
 			"FILE:///etc/passwd",
@@ -242,7 +238,9 @@ mod tests {
 			"about:blank",
 			"custom://open",
 			"http://",
-			"https:///path",
+			"https:///",
+			"https://:443/",
+			"http://:80/foo",
 			"",
 		] {
 			let menu = PageMenu {
@@ -250,18 +248,19 @@ mod tests {
 				what: WebContextMenu { link: Some(String::from(bad)), ..WebContextMenu::default() },
 			};
 			assert_eq!(menu.action(&id), None, "must reject {bad:?}");
-			let open_item = menu.menu().items.into_iter().find_map(|item| match item {
-				MenuItem::Action(action) if action.id == OPEN_LINK => Some(action),
-				_ => None,
-			});
-			assert_eq!(open_item.map(|a| a.enabled), Some(false), "must disable {bad:?}");
+			assert_eq!(open_enabled(&menu), Some(false), "must disable {bad:?}");
 		}
-		for good in ["http://example.com", "https://example.com/path?a=1", "HTTPS://EXAMPLE.COM/"] {
+		for (input, expected) in [
+			("http://example.com", "http://example.com/"),
+			("https://example.com/path?a=1", "https://example.com/path?a=1"),
+			("HTTPS://EXAMPLE.COM/", "https://example.com/"),
+		] {
 			let menu = PageMenu {
 				view: WebViewId(1),
-				what: WebContextMenu { link: Some(String::from(good)), ..WebContextMenu::default() },
+				what: WebContextMenu { link: Some(String::from(input)), ..WebContextMenu::default() },
 			};
-			assert_eq!(menu.action(&id), Some(PageAction::Load(String::from(good))));
+			assert_eq!(open_enabled(&menu), Some(true), "must enable {input:?}");
+			assert_eq!(menu.action(&id), Some(PageAction::Load(String::from(expected))));
 		}
 	}
 }
