@@ -339,6 +339,10 @@ impl WebViews {
 		)
 	)]
 	fn report(&mut self, doc: &mut Lent<'_>, node: NodeId, report: WebReport) {
+		let report = match report {
+			WebReport::Page(event) => WebReport::Page(slot::shown_page(doc.ui(), node, event)),
+			report => report,
+		};
 		#[cfg(native)]
 		let report = match report {
 			WebReport::Answer { call, result } if call >= crate::call::DRIVER_CALLS => {
@@ -376,7 +380,14 @@ impl WebViews {
 			PageAction::Edit(command) => host.webview_edit(id, command),
 			PageAction::Go(nav) => host.webview_go(id, nav),
 			PageAction::Load(url) => host.webview_navigate(id, &url),
-			PageAction::Copy(url) => host.set_clipboard_text(&url),
+			PageAction::Copy(url) => {
+				let url = self
+					.views
+					.node(id)
+					.and_then(|node| slot::shown_url(doc.ui(), node, &url))
+					.unwrap_or(url);
+				host.set_clipboard_text(&url);
+			},
 			PageAction::NewWindow(url) => {
 				if let Some(node) = self.views.node(id) {
 					deliver(doc, node, WebEvent::NewWindow(url));
