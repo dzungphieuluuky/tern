@@ -64,7 +64,7 @@ const SHORT: usize = 40;
 const COPY_MAX_BYTES: usize = 1 << 20;
 
 /// Maximum values visited while `copy` serializes a table.
-const COPY_MAX_NODES: usize = 10_000;
+const COPY_MAX_NODES: usize = 200_000;
 
 /// What the API says outside a request.
 const NO_DOCUMENT: &str = "console.no_document";
@@ -1038,17 +1038,31 @@ struct Deep {
 	seen:      Vec<usize>,
 	/// Values visited so far.
 	nodes:     usize,
+	/// Maximum values to visit before truncating.
+	max_nodes: usize,
 	/// Evaluation deadline, checked periodically so serialization cannot
 	/// outrun [`BUDGET`].
 	deadline:  Option<Instant>,
-	/// Set once [`COPY_MAX_BYTES`] or [`COPY_MAX_NODES`] is reached.
+	/// Set once [`COPY_MAX_BYTES`] or `max_nodes` is reached.
 	truncated: bool,
 }
 
 impl Deep {
 	/// Creates a fresh serialization state with `deadline`.
 	const fn new(deadline: Option<Instant>) -> Self {
-		Self { out: String::new(), seen: Vec::new(), nodes: 0, deadline, truncated: false }
+		Self {
+			out: String::new(),
+			seen: Vec::new(),
+			nodes: 0,
+			max_nodes: COPY_MAX_NODES,
+			deadline,
+			truncated: false,
+		}
+	}
+
+	/// Whether the output byte or visited-node budget is spent.
+	const fn exhausted(&self) -> bool {
+		self.truncated || self.nodes >= self.max_nodes || self.out.len() >= COPY_MAX_BYTES
 	}
 
 	/// Checks the evaluation deadline and counts one visited value.
@@ -1059,7 +1073,7 @@ impl Deep {
 		{
 			return Err(fail(tr!("console.timeout", seconds = BUDGET.as_secs_f32())));
 		}
-		if self.truncated || self.nodes >= COPY_MAX_NODES || self.out.len() >= COPY_MAX_BYTES {
+		if self.exhausted() {
 			self.truncated = true;
 			return Ok(false);
 		}
@@ -1114,11 +1128,12 @@ fn deep(doc: &Document, value: &Value, depth: usize, state: &mut Deep) -> mlua::
 		return Ok(());
 	}
 	let len = table.raw_len();
-	let remaining = COPY_MAX_NODES.saturating_sub(state.nodes);
+	let remaining = state.max_nodes.saturating_sub(state.nodes);
 	let (entries, more) = sorted_pairs_limited(table, remaining);
 	let mut wrote_any = false;
 	for (key, value) in &entries {
-		if state.truncated {
+		if state.exhausted() {
+			state.truncated = true;
 			break;
 		}
 		if wrote_any && !state.push(", ") {
@@ -1471,5 +1486,20 @@ mod tests {
 		let err = deep(&doc, &value, 0, &mut state).expect_err("expired deadline must fail");
 		let expected = tr!("console.timeout", seconds = BUDGET.as_secs_f32());
 		assert!(err.to_string().contains(expected.as_str()), "{err}");
+	}
+
+	#[test]
+	fn deep_stops_at_node_cap_without_dangling_key() {
+		let repl = Repl::new().expect("the VM starts");
+		let value = repl
+			.lua
+			.load("return {a = {1, 2, 3}, b = 1, c = 2}")
+			.eval::<Value>()
+			.expect("table");
+		let doc = Document::new();
+		let mut state = Deep { max_nodes: 5, ..Deep::new(None) };
+		deep(&doc, &value, 0, &mut state).expect("truncates cleanly");
+		assert!(state.truncated);
+		assert_eq!(state.out, "{a = {1, 2, 3}, …}");
 	}
 }
