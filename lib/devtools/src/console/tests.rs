@@ -263,3 +263,32 @@ fn expanding_a_value_publishes_its_children() {
 	assert_eq!(shown, [("1", "1"), ("2", "\"two\""), ("3", "{three = 3}")]);
 	assert!(props[2].value.id.is_some(), "nested tables expand too");
 }
+
+#[test]
+fn copy_bounds_dag_fanout_and_deep_tables() {
+	let mut p = Pair::default();
+	eval(&mut p, "copy({a = 1, b = {2, 3}})");
+	assert_eq!(p.target.copied.as_deref(), Some("{a = 1, b = {2, 3}}"));
+
+	// 3-level fan-out DAG (200^3 * 100B ≈ 800 MiB unbounded, <25 KiB in Luau).
+	p.target.copied = None;
+	eval(
+		&mut p,
+		"local leaf = {} for i = 1, 200 do leaf[i] = string.rep('x', 100) end local mid = {} for i \
+		 = 1, 200 do mid[i] = leaf end local root = {} for i = 1, 200 do root[i] = mid end \
+		 copy(root)",
+	);
+	let copied = p.target.copied.as_deref().expect("fan-out DAG copied");
+	assert!(copied.len() <= (1 << 20) + 64, "copied {} bytes", copied.len());
+	assert!(copied.contains('…'), "expected truncation marker");
+
+	// 35-level binary DAG reproducer from #1336.
+	p.target.copied = None;
+	eval(
+		&mut p,
+		"local t = { 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' } for i = 1, 35 do t = { t, t } end copy(t)",
+	);
+	let deep_dag = p.target.copied.as_deref().expect("deep DAG copied");
+	assert!(deep_dag.len() <= 1024, "copied {} bytes", deep_dag.len());
+	assert!(deep_dag.contains("{…}"), "expected depth cap marker: {deep_dag}");
+}
