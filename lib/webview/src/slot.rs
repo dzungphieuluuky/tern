@@ -1222,8 +1222,7 @@ pub fn take_warms(doc: &mut Document) -> Vec<(WebProfile, String)> {
 	std::mem::take(&mut doc.ext::<WebState>().warms)
 }
 
-/// `event` from element `node`'s web view with the addresses it carries as
-/// the app writes them ([`WebRoute::shown`]).
+/// The [`WebAddresses`] route attached to element `node`'s slot, if any.
 fn route_of(doc: &Document, node: NodeId) -> Option<&WebAddresses> {
 	doc.native_slot(node)
 		.and_then(|n| n.view.downcast_ref::<WebSlot>())
@@ -1266,6 +1265,8 @@ pub(crate) fn shown_page(
 	}
 }
 
+/// `event` from element `node`'s web view with the addresses it carries as
+/// the app writes them ([`WebRoute::shown`]).
 pub fn shown(doc: &Document, node: NodeId, event: WebEvent) -> WebEvent {
 	let Some(route) = route_of(doc, node) else {
 		return event;
