@@ -78,8 +78,9 @@ stencil-theme-geist.workspace = true
 # `HungGpus`' unit tests.
 tempfile.workspace = true
 
-# Linux's crash marker is shared with the next process without signal handlers.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux's crash marker is shared with the next process without signal handlers,
+# and Linux/Android read `CLOCK_THREAD_CPUTIME_ID` via `libc::clock_gettime`.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc.workspace = true
 
 # Drive the real wake and host sync without removing a physical device or

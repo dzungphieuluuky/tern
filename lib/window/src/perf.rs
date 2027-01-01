@@ -242,25 +242,14 @@ pub fn thread_cpu_ms() -> f64 {
 /// CPU time the calling thread has run, in ms (`CLOCK_THREAD_CPUTIME_ID`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn thread_cpu_ms() -> f64 {
-	use std::ffi::{c_int, c_long};
-	/// `CLOCK_THREAD_CPUTIME_ID` in `<time.h>`.
-	const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
-	/// `struct timespec`.
-	#[repr(C)]
-	struct Timespec {
-		/// Seconds.
-		sec:  c_long,
-		/// Nanoseconds.
-		nsec: c_long,
+	let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+	// SAFETY: `time` points to valid writable storage for `libc::timespec`.
+	if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
+		return 0.0;
 	}
-	unsafe extern "C" {
-		/// libc's `clock_gettime`.
-		fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
-	}
-	let mut time = Timespec { sec: 0, nsec: 0 };
-	// SAFETY: `time` is writable; the thread CPU clock always exists.
-	unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
-	time.sec as f64 * 1e3 + time.nsec as f64 / 1e6
+	// SAFETY: `clock_gettime` returned 0, so `time` is initialized.
+	let time = unsafe { time.assume_init() };
+	time.tv_sec as f64 * 1e3 + time.tv_nsec as f64 / 1e6
 }
 
 /// Wall time in ms: the web exposes no thread CPU clock (the page's main
@@ -1002,5 +991,19 @@ mod tests {
 		perf.set_refresh_ms(0.0);
 		perf.set_refresh_ms(f64::NAN);
 		assert_eq!(perf.refresh_ms, Some(1000.0 / 60.0));
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn thread_cpu_ms_advances_monotonically_with_work() {
+		let before = thread_cpu_ms();
+		assert!(before.is_finite() && before >= 0.0);
+		let mut acc = 0u64;
+		for i in 0..200_000u64 {
+			acc = acc.wrapping_add(std::hint::black_box(i).wrapping_mul(31));
+		}
+		std::hint::black_box(acc);
+		let after = thread_cpu_ms();
+		assert!(after.is_finite() && after >= before, "before={before}, after={after}");
 	}
 }
