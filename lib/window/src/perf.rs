@@ -223,33 +223,9 @@ impl Why {
 }
 
 /// CPU time the calling thread has run, in ms (`CLOCK_THREAD_CPUTIME_ID`).
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 pub fn thread_cpu_ms() -> f64 {
-	/// `CLOCK_THREAD_CPUTIME_ID` in `<time.h>`.
-	const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
-	unsafe extern "C" {
-		/// libSystem's `clock_gettime_nsec_np`: nanoseconds on `clock`.
-		safe fn clock_gettime_nsec_np(clock: u32) -> u64;
-	}
-	#[expect(
-		clippy::cast_precision_loss,
-		reason = "ns of thread CPU time fit an f64 exactly for centuries"
-	)]
-	let ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) as f64;
-	ns / 1e6
-}
-
-/// CPU time the calling thread has run, in ms (`CLOCK_THREAD_CPUTIME_ID`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn thread_cpu_ms() -> f64 {
-	let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-	// SAFETY: `time` points to valid writable storage for `libc::timespec`.
-	if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
-		return 0.0;
-	}
-	// SAFETY: `clock_gettime` returned 0, so `time` is initialized.
-	let time = unsafe { time.assume_init() };
-	time.tv_sec as f64 * 1e3 + time.tv_nsec as f64 / 1e6
+	stencil_os::cpu::thread_time().map_or(0.0, |d| d.as_secs_f64() * 1e3)
 }
 
 /// Wall time in ms: the web exposes no thread CPU clock (the page's main
@@ -993,17 +969,23 @@ mod tests {
 		assert_eq!(perf.refresh_ms, Some(1000.0 / 60.0));
 	}
 
-	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 	#[test]
 	fn thread_cpu_ms_advances_monotonically_with_work() {
 		let before = thread_cpu_ms();
 		assert!(before.is_finite() && before >= 0.0);
+		let mut after = before;
 		let mut acc = 0u64;
-		for i in 0..200_000u64 {
-			acc = acc.wrapping_add(std::hint::black_box(i).wrapping_mul(31));
+		for round in 0..200u64 {
+			for i in 0..100_000u64 {
+				acc = acc.wrapping_add(std::hint::black_box(i ^ round).wrapping_mul(31));
+			}
+			std::hint::black_box(acc);
+			after = thread_cpu_ms();
+			if after > before {
+				break;
+			}
 		}
-		std::hint::black_box(acc);
-		let after = thread_cpu_ms();
-		assert!(after.is_finite() && after >= before, "before={before}, after={after}");
+		assert!(after.is_finite() && after > before, "before={before}, after={after}");
 	}
 }
